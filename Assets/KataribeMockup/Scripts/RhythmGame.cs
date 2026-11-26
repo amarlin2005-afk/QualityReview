@@ -29,6 +29,8 @@ public class RhythmGame : MonoBehaviour
         public Vector3[] samplePts;
         public double measureStart, hitTime, endTime;
         public bool judged, fullyDrawn;
+        public float drawnBeat;    // 青の羽ペンがどこまで書いたか（ロング）
+        public float[] cumLen;     // 始点からの線の長さ（ロング）
         public float holdOk, holdTotal;
     }
 
@@ -49,8 +51,28 @@ public class RhythmGame : MonoBehaviour
     [Tooltip("曲ファイルの中で、最初の小節の1拍目が鳴る時間（秒）。ズレていたらここで合わせる")]
     public float firstBeatTime = 0.02f;
     [Range(0f, 1f)] public float musicVolume = 1f;
+    [Tooltip("伴奏として一緒に流す音源（曲の頭から同じ長さで書き出したもの）")]
+    public List<AudioClip> accompaniment = new List<AudioClip>();
+    [Range(0f, 1f)] public float accompanimentVolume = 0.8f;
     [Tooltip("曲と一緒にメトロノームも鳴らす（ズレの確認用）")]
     public bool metronomeWithMusic = false;
+
+    [Header("ステージの流れ")]
+    [Tooltip("お手本を書く存在の呼び名（画面の表示に使う）")]
+    public string teacherName = "精霊";
+    [Tooltip("始める前に操作説明のカードを出し、A で始める")]
+    public bool showIntroCard = true;
+    public string stageTitle = "STAGE 1　メロディ編";
+    [TextArea(3, 8)] public string howToPlay =
+        "精霊が書いたお手本を覚えて、なぞって演奏しよう\n" +
+        "左スティック：ペンの高さ（上・中・下）\n" +
+        "A / L / R：ノートを叩く（長いノートは押しっぱなし）\n" +
+        "Start：ポーズ";
+    [Tooltip("このシーンだけを直接再生して、ステージの流れごと確かめるとき用（ふだんは空でよい）")]
+    public GameSetup testSetup;
+    public int testStage = 0;
+    [Tooltip("曲が終わってから FINISH を出し、リザルトへ移るまでの秒数")]
+    public float finishSeconds = 1.8f;
 
     [Header("テンポ")]
     public float bpm = 160f;
@@ -152,6 +174,42 @@ public class RhythmGame : MonoBehaviour
     [Tooltip("何秒先のノートまで吸着の対象にするか")]
     public float noteMagnetLookahead = 1.5f;
 
+    [Header("タップは3段階・ロングは連続")]
+    [Tooltip("オン：タップノートの高さは3段階。ペンもスティックで 下／真ん中／上 の3か所を行き来する。ロングをなぞる間だけ連続で動く")]
+    public bool tapLevels = true;
+    [Tooltip("3段階の高さ（下・真ん中・上）。譜面のタップの高さは、いちばん近い段にそろえられる")]
+    public float[] levels = { 0.2f, 0.5f, 0.8f };
+    [Tooltip("これ以上倒すと上（下）の段へ。離すと真ん中に戻る")]
+    [Range(0.1f, 0.9f)] public float levelThreshold = 0.4f;
+    [Tooltip("段から段へ移る時間（秒）。0でパッと移る")]
+    public float levelMoveTime = 0.05f;
+
+    [Header("インクが薄れる（覚えて演奏する）")]
+    [Tooltip("語り部が書いたノートが、黒い線に届く前に薄れて消える。叩くと色づいて戻る")]
+    public bool fadingInk = true;
+    [Tooltip("叩く何小節前から薄れ始めるか（書かれてから叩くまでは、いつもちょうど1小節）")]
+    [Range(0f, 1f)] public float fadeStartBefore = 0.6f;
+    [Tooltip("叩く何小節前に見えなくなるか。0にすると叩く瞬間に消える（いちばんやさしい）")]
+    [Range(0f, 1f)] public float invisibleBefore = 0.25f;
+    [Tooltip("消えきったときの濃さ。0＝完全に見えない、0.1〜0.2＝うっすら残る（やさしい）")]
+    [Range(0f, 1f)] public float inkMinAlpha = 0f;
+    [Tooltip("黒い線を越えてから、もとの濃さに戻るまでの時間（秒）。0でパッと戻る")]
+    public float reappearTime = 0.08f;
+    [Tooltip("見えないノートへの高さの吸着の強さ（範囲の倍率）。1＝見えているときと同じ、0＝吸着しない")]
+    [Range(0f, 1f)] public float fadedMagnetScale = 0.5f;
+
+    public enum ImageFit { Cover, Contain, Stretch }
+
+    [Header("上の空きスペースの画像（仮のゲームイメージ）")]
+    [Tooltip("譜面の上の白いスペースに表示する画像。空なら何も出さない")]
+    public Texture2D topImage;
+    [Tooltip("Cover＝はみ出す分を切り取って隙間なく埋める／Contain＝全体が見えるように収める／Stretch＝引き伸ばす")]
+    public ImageFit topImageFit = ImageFit.Cover;
+    [Tooltip("画像の色味と透明度（白＝そのまま）")]
+    public Color topImageTint = Color.white;
+    [Tooltip("スペースの上下左右にあける余白（ワールド単位）")]
+    public float topImageMargin = 0f;
+
     [Header("見た目")]
     public Color inkColor = new Color(0.02f, 0.05f, 0.02f);
     public Color paperColor = Color.white;
@@ -169,6 +227,16 @@ public class RhythmGame : MonoBehaviour
     readonly List<MeasureGroup> groups = new List<MeasureGroup>();
     Metronome metronome;
     AudioSource musicSource;
+    readonly List<AudioSource> accSources = new List<AudioSource>();
+    bool metronomeOn;
+
+    enum Phase { Intro, Playing, Paused }
+    Phase phase = Phase.Playing;
+    float finishStartedAt = -1f;
+    bool reported;
+    readonly MenuNav pauseNav = new MenuNav();
+    int pauseSel;
+    double pausedSongTime;
     double musicEndTime = double.MaxValue;
     Transform notesRoot;
     Transform yellowPen, bluePen, blueLine;
@@ -179,6 +247,8 @@ public class RhythmGame : MonoBehaviour
     double[] demoOff, playOff;
     double loopLen;
     int nextGroupIndex;
+    bool noMoreMeasures;      // これ以上新しい小節を作らない（曲の終わり）
+    double lastPlayEnd;       // 作った小節のうち、いちばん最後にプレイが終わる時間
     readonly List<Vector2> guideKeys = new List<Vector2>();   // 青の羽ペンの道筋（x＝通しの拍）
     float paperScroll, penPaper, penH = 0.5f;                 // 紙の流れ・青の羽ペンの位置（小節単位）
     bool demoActive, playActive;
@@ -189,6 +259,8 @@ public class RhythmGame : MonoBehaviour
     float inputDir;              // スティックで動かそうとしている向き（-1〜1）
     bool magnetLocked;
     float stickDirSign;
+    float stickValue;            // スティックの上下の値（キーボード含む、-1〜1）
+    float levelVelocity;
     int magnetMissFrames;
     float magnetOffset, magnetOffsetVel;   // 吸い付いた瞬間の線とのずれ（なめらかに0へ縮める）
     float penScale = 1f;
@@ -214,6 +286,7 @@ public class RhythmGame : MonoBehaviour
 
     void Start()
     {
+        ApplyStageConfig();
         SetupCamera();
         BuildStage();
         metronome = GetComponent<Metronome>();
@@ -222,12 +295,54 @@ public class RhythmGame : MonoBehaviour
         musicSource.playOnAwake = false;
         musicSource.spatialBlend = 0f;
         musicSource.hideFlags = HideFlags.HideInInspector;
+        foreach (var c in accompaniment)
+        {
+            if (c == null) continue;
+            var a = gameObject.AddComponent<AudioSource>();
+            a.playOnAwake = false;
+            a.spatialBlend = 0f;
+            a.hideFlags = HideFlags.HideInInspector;
+            a.clip = c;
+            accSources.Add(a);
+        }
 
         string text = chartFile != null ? chartFile.text : DefaultChart;
         measures = Chart.Parse(text, beatsPerMeasure);
+        if (tapLevels && levels != null && levels.Length > 0)
+        {
+            // タップの高さを、いちばん近い段にそろえる
+            foreach (var m in measures)
+                foreach (var n in m.notes)
+                    if (n.type == NoteType.Tap)
+                        n.points[0] = new Vector2(n.points[0].x, NearestLevel(n.points[0].y));
+        }
         Debug.Log($"[譜面] {measures.Count} 小節を読み込みました");
 
-        StartSong();
+        if (showIntroCard) phase = Phase.Intro;   // 操作説明を出して、A で始める
+        else StartSong();
+    }
+
+    /// <summary>メニューから来たときは、ステージの設定（譜面・音源・テンポ）を使う</summary>
+    void ApplyStageConfig()
+    {
+        if (!GameProgress.InFlow && testSetup != null)
+        {
+            GameProgress.Setup = testSetup;
+            GameProgress.CurrentStage = testStage;
+        }
+        var cfg = GameProgress.Current;
+        if (cfg == null || cfg.mode != StageConfig.Mode.Performer) return;
+        if (cfg.chart != null) chartFile = cfg.chart;
+        music = cfg.playerPart;
+        musicVolume = cfg.playerPartVolume;
+        accompaniment = new List<AudioClip>(cfg.accompaniment);
+        accompanimentVolume = cfg.accompanimentVolume;
+        bpm = cfg.bpm;
+        beatsPerMeasure = cfg.beatsPerMeasure;
+        firstBeatTime = cfg.firstBeatTime;
+        stageTitle = cfg.stageTitle;
+        if (!string.IsNullOrEmpty(cfg.howToPlay)) howToPlay = cfg.howToPlay;
+        loop = false;   // ステージは1回きり
     }
 
     void SetupCamera()
@@ -256,7 +371,7 @@ public class RhythmGame : MonoBehaviour
 
         // 黒い判定ラインと目盛り（高さ 0 / 0.5 / 1）
         Shapes.CreateSegment(stage, "JudgeLine", new Vector3(blackLineX, paperTopY), new Vector3(blackLineX, paperBottomY), inkColor, 0.14f, 3);
-        foreach (float h in new[] { 0f, 0.5f, 1f })
+        foreach (float h in (tapLevels && levels != null && levels.Length > 0 ? levels : new[] { 0f, 0.5f, 1f }))
             Shapes.CreateSegment(stage, "Tick", new Vector3(blackLineX - 0.28f, H(h)), new Vector3(blackLineX + 0.18f, H(h)), inkColor, 0.04f, 3);
 
         // 水色の小節線（青の羽ペンと一緒に動く）
@@ -271,6 +386,10 @@ public class RhythmGame : MonoBehaviour
         Shapes.CreateDisk(yellowPen, "Disk", 0.22f, playerColor, 12);
 
         notesRoot = new GameObject("Notes").transform;
+
+        topImageRenderer = new GameObject("TopImage").AddComponent<SpriteRenderer>();
+        topImageRenderer.sortingOrder = -10;   // 線や羽ペンより後ろ
+        topImageRenderer.sharedMaterial = Shapes.Material;   // ライトの影響を受けない（暗くならない）マテリアル
     }
 
     void StartSong()
@@ -278,6 +397,8 @@ public class RhythmGame : MonoBehaviour
         foreach (var g in groups) Destroy(g.root.gameObject);
         groups.Clear();
         nextGroupIndex = 0;
+        noMoreMeasures = false;
+        lastPlayEnd = 0;
         guideKeys.Clear();
         paperScroll = penPaper = 0f;
         penH = 0.5f;
@@ -290,27 +411,123 @@ public class RhythmGame : MonoBehaviour
         noteMagnetNote = noteMagnetEscaped = null;
         magnetLocked = false;
 
-        musicSource.Stop();
-        if (music != null)
+        finishStartedAt = -1f;
+        reported = false;
+        phase = Phase.Playing;
+
+        StopMusic();
+        if (HasMusic)
         {
             // 曲の「最初の1拍目」がゲームの0秒になるように、曲の再生を予約する
             songStartDsp = AudioSettings.dspTime + 0.6 + Math.Max(0.0, firstBeatTime);
-            musicSource.clip = music;
-            musicSource.volume = musicVolume;
-            musicSource.PlayScheduled(songStartDsp - firstBeatTime);
-            musicEndTime = music.length - firstBeatTime;
-            if (metronomeWithMusic) metronome.Begin(songStartDsp, BeatSec, beatsPerMeasure, 0);
-            else metronome.Stop();
+            ScheduleMusic();
+            float len = music != null ? music.length : 0f;
+            foreach (var a in accSources) len = Mathf.Max(len, a.clip.length);
+            musicEndTime = len - firstBeatTime;
+            metronomeOn = metronomeWithMusic;
         }
         else
         {
             // 1小節のカウントインのあとに始まる
             songStartDsp = AudioSettings.dspTime + 0.3 + MeasureSec;
             musicEndTime = double.MaxValue;
-            metronome.Begin(songStartDsp, BeatSec, beatsPerMeasure, -beatsPerMeasure);
+            metronomeOn = true;
         }
+        if (metronomeOn) metronome.Begin(songStartDsp, BeatSec, beatsPerMeasure, HasMusic ? 0 : -beatsPerMeasure);
+        else metronome.Stop();
         songTime = AudioSettings.dspTime - songStartDsp;
         prevSongTime = songTime;
+    }
+
+    bool HasMusic => music != null || accSources.Count > 0;
+
+    void StopMusic()
+    {
+        musicSource.Stop();
+        foreach (var a in accSources) a.Stop();
+    }
+
+    /// <summary>
+    /// 全部の音源を、songStartDsp に合わせて予約する（途中からでもOK：ポーズから戻るとき）。
+    /// 音源の時刻 = 曲の時刻 + firstBeatTime
+    /// </summary>
+    void ScheduleMusic()
+    {
+        double now = AudioSettings.dspTime + 0.05;
+        double clipZeroDsp = songStartDsp - firstBeatTime;   // 音源の0秒が鳴る時刻
+        ScheduleOne(musicSource, music, musicVolume, now, clipZeroDsp);
+        foreach (var a in accSources) ScheduleOne(a, a.clip, accompanimentVolume, now, clipZeroDsp);
+    }
+
+    static void ScheduleOne(AudioSource a, AudioClip c, float vol, double now, double clipZeroDsp)
+    {
+        if (c == null) return;
+        a.clip = c;
+        a.volume = vol;
+        a.Stop();
+        if (clipZeroDsp >= now)
+        {
+            a.timeSamples = 0;
+            a.PlayScheduled(clipZeroDsp);
+        }
+        else
+        {
+            double offset = now - clipZeroDsp;
+            if (offset >= c.length) return;
+            a.timeSamples = Mathf.Clamp((int)(offset * c.frequency), 0, c.samples - 1);
+            a.PlayScheduled(now);
+        }
+    }
+
+    // ------------------------------------------------------------------ pause
+
+    void Pause()
+    {
+        phase = Phase.Paused;
+        pausedSongTime = songTime;
+        StopMusic();
+        metronome.Stop();
+        pauseSel = 0;
+    }
+
+    void Resume()
+    {
+        // 止めた所から、少し間をおいて続きを鳴らす
+        songStartDsp = AudioSettings.dspTime + 0.25 - pausedSongTime;
+        songTime = pausedSongTime - 0.25;
+        prevSongTime = songTime;
+        if (HasMusic) ScheduleMusic();
+        if (metronomeOn) metronome.Begin(songStartDsp, BeatSec, beatsPerMeasure, -beatsPerMeasure);
+        phase = Phase.Playing;
+    }
+
+    string[] PauseItems => GameProgress.InFlow
+        ? new[] { "つづける", "はじめからやり直す", "メニューへもどる" }
+        : new[] { "つづける", "はじめからやり直す" };
+
+    void UpdatePause()
+    {
+        pauseNav.Read();
+        var items = PauseItems;
+        if (pauseNav.Move != 0) pauseSel = (pauseSel + pauseNav.Move + items.Length) % items.Length;
+        if (pauseNav.Pause || pauseNav.Back) { Resume(); return; }
+        if (!pauseNav.Confirm) return;
+        if (pauseSel == 0) Resume();
+        else if (pauseSel == 1) StartSong();
+        else GameProgress.GoMenu();
+    }
+
+    void ReportResult()
+    {
+        reported = true;
+        int total = perfect + good + miss;
+        var r = new StageResult
+        {
+            stageTitle = stageTitle,
+            perfect = perfect, good = good, miss = miss, maxCombo = maxCombo,
+            accuracy = total > 0 ? (perfect + good * 0.5f) / total * 100f : 0f
+        };
+        GameProgress.Finish(r);
     }
 
     // ------------------------------------------------------------------ loop
@@ -321,7 +538,33 @@ public class RhythmGame : MonoBehaviour
         var kb = Keyboard.current;
         hasGamepad = gp != null;
 
-        if ((gp != null && gp.startButton.wasPressedThisFrame) || (kb != null && kb.rKey.wasPressedThisFrame))
+        if (phase == Phase.Intro)
+        {
+            if ((gp != null && gp.buttonSouth.wasPressedThisFrame) || (kb != null && (kb.spaceKey.wasPressedThisFrame || kb.enterKey.wasPressedThisFrame)))
+                StartSong();
+            LayoutTopImage();
+            return;
+        }
+        if (phase == Phase.Paused) { UpdatePause(); LayoutTopImage(); return; }
+
+        // FINISH を出してしばらくしたら、リザルトへ
+        if (finished && GameProgress.InFlow && !reported && Time.unscaledTime - finishStartedAt >= finishSeconds)
+        {
+            ReportResult();
+            return;
+        }
+
+        if (((gp != null && gp.startButton.wasPressedThisFrame) || (kb != null && kb.escapeKey.wasPressedThisFrame)) && !finished)
+        {
+            Pause();
+            return;
+        }
+        if (kb != null && kb.rKey.wasPressedThisFrame)   // 確認用：すぐやり直す
+        {
+            StartSong();
+            return;
+        }
+        if (finished && !GameProgress.InFlow && gp != null && gp.startButton.wasPressedThisFrame)
         {
             StartSong();
             return;
@@ -335,13 +578,23 @@ public class RhythmGame : MonoBehaviour
         ReadInput(gp, kb, out bool pressed, out bool held);
 
         int loopIdx = t < 0 ? -1 : (int)Math.Floor(t / loopLen);
-        bool ended = (!loop && loopIdx >= 1) || t > musicEndTime;
-        if (ended && !finished) { finished = true; metronome.Stop(); }
+        // 曲があるときは、曲の中で最後までプレイしきれない小節は作らず、最後の小節を弾き終えたら終わる
+        bool ended = (!loop && loopIdx >= 1) || (noMoreMeasures && t > lastPlayEnd + 0.3);
+        if (ended && !finished) { finished = true; finishStartedAt = Time.unscaledTime; metronome.Stop(); }
 
         if (!ended)
         {
             // 新しい小節は、お手本が始まる時に作る
-            while (t >= 0 && DemoStart(nextGroupIndex) <= t) CreateGroup(nextGroupIndex++);
+            while (!noMoreMeasures && t >= 0 && DemoStart(nextGroupIndex) <= t)
+            {
+                int i = nextGroupIndex;
+                double playEnd = PlayStart(i) + MeasureSpan(i) * MeasureSec;
+                if (music != null && playEnd > musicEndTime + 0.05) { noMoreMeasures = true; break; }
+                CreateGroup(i);
+                lastPlayEnd = Math.Max(lastPlayEnd, playEnd);
+                nextGroupIndex++;
+            }
+            if (!loop && nextGroupIndex >= measures.Count) { noMoreMeasures = true; }
             UpdateTimeline(t);
         }
         else
@@ -353,12 +606,87 @@ public class RhythmGame : MonoBehaviour
         UpdateBluePen();
 
         double jt = t - inputOffsetMs / 1000.0;
+        // タップは3段階：ロングをなぞっていない間は、ペンを段に置く
+        bool steppedNow = tapLevels && levels != null && levels.Length == 3 && !(held && LongActive(jt));
+        if (steppedNow) ApplyLevels();
+
         ApplyMagnet(jt, held);
-        if (!magnetLocked) ApplyNoteMagnet(jt);
+        if (steppedNow) noteMagnetNote = null;          // 段のときは高さの吸着はいらない
+        else if (!magnetLocked) ApplyNoteMagnet(jt);
         else noteMagnetNote = null;
         if (pressed) OnPress(jt);
         UpdateHoldsAndMisses(jt, dt, held);
         UpdatePlayerPen(held);
+        LayoutTopImage();
+    }
+
+    // ------------------------------------------------------------------ top image
+
+    SpriteRenderer topImageRenderer;
+    Texture2D builtFor;
+    ImageFit builtFit;
+    float builtAspect;
+
+    /// <summary>上の空きスペース（紙の上の線〜画面の上端）に画像を合わせる。Inspectorで変えるとすぐ反映</summary>
+    void LayoutTopImage()
+    {
+        if (topImageRenderer == null) return;
+        var cam = Camera.main;
+        if (topImage == null || cam == null)
+        {
+            topImageRenderer.enabled = false;
+            return;
+        }
+
+        float halfH = cam.orthographicSize;
+        float halfW = halfH * cam.aspect;
+        Vector3 c = cam.transform.position;
+        float left = c.x - halfW + topImageMargin;
+        float right = c.x + halfW - topImageMargin;
+        float top = c.y + halfH - topImageMargin;
+        float bottom = paperTopY + topImageMargin;
+        float areaW = right - left, areaH = top - bottom;
+        if (areaW <= 0.01f || areaH <= 0.01f) { topImageRenderer.enabled = false; return; }
+        float areaAspect = areaW / areaH;
+
+        // 画像・合わせ方・スペースの縦横比が変わったときだけ作り直す
+        if (builtFor != topImage || builtFit != topImageFit || Mathf.Abs(builtAspect - areaAspect) > 0.001f || topImageRenderer.sprite == null)
+        {
+            Rect r = new Rect(0, 0, topImage.width, topImage.height);
+            if (topImageFit == ImageFit.Cover)
+            {
+                // スペースと同じ縦横比になるよう、真ん中を切り抜く
+                float texAspect = (float)topImage.width / topImage.height;
+                if (texAspect > areaAspect)
+                {
+                    float w = topImage.height * areaAspect;
+                    r = new Rect((topImage.width - w) * 0.5f, 0, w, topImage.height);
+                }
+                else
+                {
+                    float h = topImage.width / areaAspect;
+                    r = new Rect(0, (topImage.height - h) * 0.5f, topImage.width, h);
+                }
+            }
+            if (topImageRenderer.sprite != null) Destroy(topImageRenderer.sprite);
+            topImageRenderer.sprite = Sprite.Create(topImage, r, new Vector2(0.5f, 0.5f), 100f);
+            builtFor = topImage;
+            builtFit = topImageFit;
+            builtAspect = areaAspect;
+        }
+
+        Vector2 size = topImageRenderer.sprite.bounds.size;
+        float sx = areaW / size.x, sy = areaH / size.y;
+        Vector3 scale;
+        switch (topImageFit)
+        {
+            case ImageFit.Contain: float s = Mathf.Min(sx, sy); scale = new Vector3(s, s, 1f); break;
+            default: scale = new Vector3(sx, sy, 1f); break;   // Cover（切り抜き済み）と Stretch
+        }
+        topImageRenderer.transform.position = new Vector3((left + right) * 0.5f, (top + bottom) * 0.5f, 0f);
+        topImageRenderer.transform.localScale = scale;
+        topImageRenderer.color = topImageTint;
+        topImageRenderer.enabled = true;
     }
 
     void UpdateClock()
@@ -416,6 +744,7 @@ public class RhythmGame : MonoBehaviour
         {
             float vDir = kbDir != 0f ? kbDir : stickY;
             stickDirSign = Mathf.Abs(vDir) >= directionThreshold ? Mathf.Sign(vDir) : 0f;
+            stickValue = vDir;
         }
 
         float target;
@@ -554,6 +883,14 @@ public class RhythmGame : MonoBehaviour
         }
     }
 
+    /// <summary>この小節のノートが何小節ぶん続くか（はみ出すロングがあれば2以上）</summary>
+    int MeasureSpan(int i)
+    {
+        float maxBeat = 0f;
+        foreach (var n in measures[i % measures.Count].notes) maxBeat = Mathf.Max(maxBeat, n.EndBeat);
+        return Mathf.Max(1, Mathf.CeilToInt(maxBeat / beatsPerMeasure - 1e-4f));
+    }
+
     double DemoStart(int i)
     {
         int N = measures.Count;
@@ -665,6 +1002,10 @@ public class RhythmGame : MonoBehaviour
                 n.sampleBeats[i] = b;
                 n.samplePts[i] = new Vector3(BeatToX(b), H(d.HeightAt(b)), 0f);
             }
+            n.cumLen = new float[count];
+            for (int i = 1; i < count; i++)
+                n.cumLen[i] = n.cumLen[i - 1] + Vector3.Distance(n.samplePts[i - 1], n.samplePts[i]);
+
             // 黒い太線の上に白い細線を重ねて「縁取りの帯」に見せる
             n.outer = Shapes.CreateLine(n.go.transform, "Outer", inkColor, longWidth, 5);
             n.inner = Shapes.CreateLine(n.go.transform, "Inner", paperColor, longWidth - 0.16f, 6);
@@ -693,10 +1034,94 @@ public class RhythmGame : MonoBehaviour
             float penBeat = (penPaper - g.index) * beatsPerMeasure;
             foreach (var n in g.notes)
             {
-                if (n.fullyDrawn) continue;
-                DrawPartial(n, penBeat);
+                if (!n.fullyDrawn) DrawPartial(n, penBeat);
+                if (fadingInk && !n.judged && n.go.activeSelf) ApplyInkFade(n);
             }
         }
+    }
+
+    /// <summary>叩くまでの残り時間から、インクの濃さ（1＝くっきり → inkMinAlpha＝消えた）</summary>
+    float InkAlpha(double timeToHit)
+    {
+        if (!fadingInk) return 1f;
+        // 黒い線を越えたら、また見えるようになる
+        if (timeToHit <= 0)
+        {
+            float back = reappearTime <= 0f ? 1f : Mathf.Clamp01((float)(-timeToHit) / reappearTime);
+            return Mathf.Lerp(inkMinAlpha, 1f, back);
+        }
+        float M = MeasureSec;
+        float a = Mathf.InverseLerp(invisibleBefore * M, Mathf.Max(fadeStartBefore, invisibleBefore + 0.01f) * M, (float)timeToHit);
+        return Mathf.Lerp(inkMinAlpha, 1f, a);
+    }
+
+    void ApplyInkFade(NoteView n)
+    {
+        double t = songTime;
+        if (n.data.type == NoteType.Tap)
+        {
+            Shapes.SetColor(n.outer, WithAlpha(inkColor, InkAlpha(n.hitTime - t)));
+            return;
+        }
+        // ロング：線の場所ごとに「そこを叩く時間」までの残りで濃さを変える
+        //   書いた所はくっきり → 黒い線に近づくと消える → 黒い線を越えた所からまた見える
+        // 濃さが切り替わる境目の拍だけをグラデーションの点にする（最大6点）
+        var colorKeys = new[] { new GradientColorKey(inkColor, 0f), new GradientColorKey(inkColor, 1f) };
+        var paperKeys = new[] { new GradientColorKey(paperColor, 0f), new GradientColorKey(paperColor, 1f) };
+        float start = n.data.StartBeat;
+        float end = Mathf.Max(start + 0.001f, n.drawnBeat);
+        float M = MeasureSec;
+        fadeBeats.Clear();
+        fadeBeats.Add(start);
+        fadeBeats.Add(end);
+        foreach (double T in new double[] { fadeStartBefore * M, invisibleBefore * M, 0.0, -reappearTime })
+        {
+            float b = (float)((t + T - n.measureStart) / BeatSec);
+            if (b > start && b < end) fadeBeats.Add(b);
+        }
+        fadeBeats.Sort();
+
+        float totalLen = Mathf.Max(1e-4f, LengthAt(n, end));
+        var keys = new List<GradientAlphaKey>();
+        float lastF = -1f;
+        foreach (float b in fadeBeats)
+        {
+            float f = Mathf.Clamp01(LengthAt(n, b) / totalLen);
+            if (f - lastF < 0.0005f && keys.Count > 0) continue;
+            keys.Add(new GradientAlphaKey(InkAlpha(n.measureStart + b * BeatSec - t), f));
+            lastF = f;
+        }
+        var alphaKeys = keys.ToArray();
+        var go = new Gradient();
+        go.SetKeys(colorKeys, alphaKeys);
+        n.outer.colorGradient = go;
+        var gi = new Gradient();
+        gi.SetKeys(paperKeys, alphaKeys);
+        n.inner.colorGradient = gi;
+    }
+
+    readonly List<float> fadeBeats = new List<float>();
+
+    /// <summary>ロングの線の、始点からその拍までの長さ（グラデーションは線の長さに沿ってかかるため）</summary>
+    float LengthAt(NoteView n, float beat)
+    {
+        var bs = n.sampleBeats;
+        if (beat <= bs[0]) return 0f;
+        for (int i = 1; i < bs.Length; i++)
+        {
+            if (beat <= bs[i])
+            {
+                float u = (beat - bs[i - 1]) / Mathf.Max(1e-5f, bs[i] - bs[i - 1]);
+                return Mathf.Lerp(n.cumLen[i - 1], n.cumLen[i], u);
+            }
+        }
+        return n.cumLen[bs.Length - 1];
+    }
+
+    static Color WithAlpha(Color c, float a)
+    {
+        c.a = a;
+        return c;
     }
 
     void DrawPartial(NoteView n, float penBeat)
@@ -717,12 +1142,14 @@ public class RhythmGame : MonoBehaviour
         for (int i = 0; i < k; i++) buffer.Add(n.samplePts[i]);
         buffer.Add(new Vector3(BeatToX(penBeat), H(n.data.HeightAt(penBeat)), 0f));
         SetLongPoints(n, buffer.ToArray());
+        n.drawnBeat = penBeat;
     }
 
     void DrawFull(NoteView n)
     {
         n.go.SetActive(true);
         if (n.data.type == NoteType.Long) SetLongPoints(n, n.samplePts);
+        n.drawnBeat = n.data.EndBeat;
         n.fullyDrawn = true;
     }
 
@@ -862,7 +1289,9 @@ public class RhythmGame : MonoBehaviour
         }
         else
         {
-            noteMagnetNote = Mathf.Abs(playerH - nh) <= noteMagnetRange ? next : null;
+            float range = noteMagnetRange;
+            if (fadingInk) range *= Mathf.Lerp(fadedMagnetScale, 1f, InkAlpha(next.hitTime - t));   // 見えないノートには弱く
+            noteMagnetNote = Mathf.Abs(playerH - nh) <= range ? next : null;
         }
 
         if (noteMagnetNote != null)
@@ -889,6 +1318,35 @@ public class RhythmGame : MonoBehaviour
                 if (next == null || n.hitTime < next.hitTime) next = n;
             }
         return next;
+    }
+
+    float NearestLevel(float h)
+    {
+        float best = levels[0];
+        foreach (float l in levels) if (Mathf.Abs(l - h) < Mathf.Abs(best - h)) best = l;
+        return best;
+    }
+
+    bool LongActive(double t)
+    {
+        foreach (var g in groups)
+            foreach (var n in g.notes)
+                if (!n.judged && n.data.type == NoteType.Long && t >= n.hitTime && t <= n.endTime) return true;
+        return false;
+    }
+
+    /// <summary>スティックで 下／真ん中／上 の段を選び、ペンをその段へ移す</summary>
+    void ApplyLevels()
+    {
+        int lv = stickValue >= levelThreshold ? 2 : stickValue <= -levelThreshold ? 0 : 1;
+        float target = levels[lv];
+        playerH = levelMoveTime <= 0f
+            ? target
+            : Mathf.SmoothDamp(playerH, target, ref levelVelocity, levelMoveTime, Mathf.Infinity, Time.deltaTime);
+        // 連続モードの状態もここに合わせておく（ロングに入ったとき飛ばないように）
+        moveTarget = playerH;
+        stickFiltered = playerH;
+        playerVelocity = 0f;
     }
 
     bool DirectionOk(float slope)
@@ -974,7 +1432,9 @@ public class RhythmGame : MonoBehaviour
             default: miss++; combo = 0; c = missColor; break;
         }
         maxCombo = Mathf.Max(maxCombo, combo);
-        Shapes.SetColor(n.outer, c);   // 思い出せたノートは色づく
+        if (j == Judge.Miss) c.a = 0.6f;
+        Shapes.SetColor(n.outer, c);   // 思い出せたノートは色づいて戻ってくる
+        if (n.inner != null) Shapes.SetColor(n.inner, paperColor);
 
         lastJudgeText = j.ToString();
         lastJudgeDetail = detail;
@@ -993,7 +1453,7 @@ public class RhythmGame : MonoBehaviour
         string phase = finished ? "おしまい"
             : songTime < 0 ? "カウント"
             : demoActive && playActive ? "いっしょに（お手本とあなたの番）"
-            : demoActive ? "語り部のお手本"
+            : demoActive ? $"{teacherName}のお手本"
             : playActive ? "あなたの番" : "";
 
         string dots = "";
@@ -1004,7 +1464,8 @@ public class RhythmGame : MonoBehaviour
         string measureInfo = hudMeasureIndex >= 0 && measures != null && !finished
             ? $"譜面 {hudMeasureIndex % measures.Count + 1}/{measures.Count} 小節目"
             : "";
-        GUI.Label(new Rect(40 * s, 30 * s, 1000 * s, 50 * s), $"{phase}   {measureInfo}   {(finished ? "" : dots)}", st);
+        if (this.phase == Phase.Intro) phase = "";
+        GUI.Label(new Rect(40 * s, 30 * s, 1400 * s, 50 * s), $"{stageTitle}　　{phase}   {measureInfo}   {(finished || this.phase == Phase.Intro ? "" : dots)}", st);
 
         var right = new GUIStyle(st) { alignment = TextAnchor.UpperRight, fontSize = Mathf.RoundToInt(26 * s) };
         GUI.Label(new Rect(Screen.width - 640 * s, 30 * s, 600 * s, 160 * s),
@@ -1019,20 +1480,40 @@ public class RhythmGame : MonoBehaviour
             GUI.Label(new Rect(0, 215 * s, Screen.width, 40 * s), lastJudgeDetail, small);
         }
 
-        if (finished)
+        if (finished && !GameProgress.InFlow)
         {
             int total = perfect + good + miss;
             float acc = total > 0 ? (perfect + good * 0.5f) / total * 100f : 0f;
             var big = new GUIStyle(st) { fontSize = Mathf.RoundToInt(48 * s), alignment = TextAnchor.UpperCenter };
-            GUI.Label(new Rect(0, 280 * s, Screen.width, 70 * s), $"思い出せた割合 {acc:0.0}%　（Start / R でもう一度）", big);
+            GUI.Label(new Rect(0, 280 * s, Screen.width, 70 * s), $"思い出せた割合 {acc:0.0}%　（Start でもう一度）", big);
         }
 
         var hint = new GUIStyle(st) { fontSize = Mathf.RoundToInt(22 * s), alignment = TextAnchor.LowerCenter };
         hint.normal.textColor = Color.white;
         string controls = hasGamepad
-            ? "左スティック：高さ　A / L / R：ノート（長いノートは押しっぱなし）　Start：リスタート"
-            : "コントローラー未接続：W/S（↑/↓）で高さ　Space：ノート　R：リスタート";
+            ? "左スティック：高さ　A / L / R：ノート（長いノートは押しっぱなし）　Start：ポーズ"
+            : "コントローラー未接続：W/S（↑/↓）で高さ　Space：ノート　Esc：ポーズ　R：やり直す";
         GUI.Label(new Rect(0, Screen.height - 70 * s, Screen.width, 50 * s), controls, hint);
+
+        // 重ねて出す画面
+        if (this.phase == Phase.Intro)
+        {
+            UIKit.Card(1100, 560, out float x, out float y);
+            UIKit.Label(UIKit.R(x + 60, y + 50, 980, 80), stageTitle, 48, UIKit.Ink, TextAnchor.MiddleLeft, true);
+            UIKit.Label(UIKit.R(x + 60, y + 150, 980, 280), howToPlay, 30, UIKit.Ink, TextAnchor.UpperLeft);
+            UIKit.Label(UIKit.R(x, y + 460, 1100, 70), "A ではじめる", 36, UIKit.Blue, TextAnchor.MiddleCenter, true);
+        }
+        else if (this.phase == Phase.Paused)
+        {
+            var items = PauseItems;
+            UIKit.Card(900, 160 + items.Length * 84 + 40, out float x, out float y);
+            UIKit.Label(UIKit.R(x, y + 40, 900, 80), "ポーズ", 48, UIKit.Ink, TextAnchor.MiddleCenter, true);
+            UIKit.Menu(x + 60, y + 150, 780, items, pauseSel);
+        }
+        else if (finished && GameProgress.InFlow)
+        {
+            FinishBanner.Draw(Time.unscaledTime - finishStartedAt);
+        }
     }
 
     // ------------------------------------------------------------------ sample
