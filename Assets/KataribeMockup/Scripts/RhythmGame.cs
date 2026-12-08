@@ -56,6 +56,8 @@ public class RhythmGame : MonoBehaviour
     [Range(0f, 1f)] public float accompanimentVolume = 0.8f;
     [Tooltip("曲と一緒にメトロノームも鳴らす（ズレの確認用）")]
     public bool metronomeWithMusic = false;
+    [Tooltip("メトロノームの音量（0〜1）")]
+    [Range(0f, 1f)] public float metronomeVolume = 0.3f;
 
     [Header("ステージの流れ")]
     [Tooltip("お手本を書く存在の呼び名（画面の表示に使う）")]
@@ -179,6 +181,32 @@ public class RhythmGame : MonoBehaviour
     public bool tapLevels = true;
     [Tooltip("3段階の高さ（下・真ん中・上）。譜面のタップの高さは、いちばん近い段にそろえられる")]
     public float[] levels = { 0.2f, 0.5f, 0.8f };
+
+    [Header("開始前のデモ（これから起こる動きを、2小節ぶんくり返して見せる）")]
+    public bool introDemo = true;
+    [Tooltip("デモに使う小節（1から数える）。0 なら自動：単発だけの小節と、ロングと単発がまざった小節を1つずつ")]
+    public int demoMeasureA = 0, demoMeasureB = 0;
+    [Tooltip("デモ中もメトロノームを鳴らす")]
+    public bool demoMetronome = false;
+
+    [Header("コンボ（語り部の線の右の余白に、大きな数字と COMBO）")]
+    public bool showComboBig = true;
+    [Tooltip("この数から表示する")]
+    public int comboMinToShow = 2;
+    [Tooltip("数字の大きさ（1080p のときのピクセル）")]
+    public int comboFontSize = 150;
+    public Color comboColor = new Color(60f / 255f, 50f / 255f, 50f / 255f, 0.9f);
+    [Tooltip("オン：横の位置は、語り部の線の右端と画面の右端の真ん中に自動で置く")]
+    public bool comboAutoX = true;
+    [Tooltip("表示の中心（ワールド座標）。横は Combo Auto X がオフのときだけ使う")]
+    public float comboX = 7f;
+    public float comboY = -1.75f;
+
+    [Header("レーンの線（楽譜の五線のように、ノーツが乗る線）")]
+    public bool showLaneLines = true;
+    [Tooltip("紙の端のフレームと同じ茶色を、少し透かした色")]
+    public Color laneLineColor = new Color(60f / 255f, 50f / 255f, 50f / 255f, 0.35f);
+    public float laneLineWidth = 0.04f;
     [Tooltip("これ以上倒すと上（下）の段へ。離すと真ん中に戻る")]
     [Range(0.1f, 0.9f)] public float levelThreshold = 0.4f;
     [Tooltip("段から段へ移る時間（秒）。0でパッと移る")]
@@ -203,6 +231,8 @@ public class RhythmGame : MonoBehaviour
     [Header("上の空きスペースの画像（仮のゲームイメージ）")]
     [Tooltip("譜面の上の白いスペースに表示する画像。空なら何も出さない")]
     public Texture2D topImage;
+    [Tooltip("判定を文字（Perfect など）で画面上に出す。判定の画像（JudgeImages）を使うときはオフ")]
+    public bool showJudgeText = true;
     [Tooltip("Cover＝はみ出す分を切り取って隙間なく埋める／Contain＝全体が見えるように収める／Stretch＝引き伸ばす")]
     public ImageFit topImageFit = ImageFit.Cover;
     [Tooltip("画像の色味と透明度（白＝そのまま）")]
@@ -214,8 +244,8 @@ public class RhythmGame : MonoBehaviour
     public Color inkColor = new Color(0.02f, 0.05f, 0.02f);
     public Color paperColor = Color.white;
     public Color playerColor = new Color(0.88f, 0.65f, 0.15f);
-    public Color narratorColor = new Color(0.08f, 0.25f, 0.50f);
-    public Color barLineColor = new Color(0.35f, 0.65f, 1f);
+    public Color narratorColor = new Color(60f / 255f, 50f / 255f, 50f / 255f);   // 紙の端のフレームと同じ茶色
+    public Color barLineColor = new Color(60f / 255f, 50f / 255f, 50f / 255f, 0.6f);
     public Color perfectColor = new Color(0.95f, 0.68f, 0.10f);
     public Color goodColor = new Color(0.98f, 0.84f, 0.50f);
     public Color missColor = new Color(0.72f, 0.72f, 0.72f);
@@ -230,7 +260,17 @@ public class RhythmGame : MonoBehaviour
     readonly List<AudioSource> accSources = new List<AudioSource>();
     bool metronomeOn;
 
-    enum Phase { Intro, Playing, Paused }
+    enum Phase { Intro, Playing, Paused, Result }
+
+    /// <summary>曲を最後まで終えたときに呼ばれる（StageSession が受け取る）。受け取る側がいなければ、今までどおり Result シーンへ</summary>
+    public event Action<StageResult> StageFinished;
+    /// <summary>ノーツを判定したとき（0＝Perfect、1＝Good、2＝Miss、プレイヤーの羽ペンの位置）</summary>
+    public event Action<int, Vector3> NoteJudged;
+    /// <summary>曲を始めたとき（やり直しも含む）</summary>
+    public event Action SongStarted;
+    /// <summary>譜面のノーツの数</summary>
+    public int NoteCount { get; private set; }
+    bool UsesFlow => GameProgress.InFlow || StageFinished != null;
     Phase phase = Phase.Playing;
     float finishStartedAt = -1f;
     bool reported;
@@ -291,6 +331,7 @@ public class RhythmGame : MonoBehaviour
         BuildStage();
         metronome = GetComponent<Metronome>();
         if (metronome == null) metronome = gameObject.AddComponent<Metronome>();
+        metronome.volume = metronomeVolume;
         musicSource = gameObject.AddComponent<AudioSource>();
         musicSource.playOnAwake = false;
         musicSource.spatialBlend = 0f;
@@ -317,8 +358,14 @@ public class RhythmGame : MonoBehaviour
                         n.points[0] = new Vector2(n.points[0].x, NearestLevel(n.points[0].y));
         }
         Debug.Log($"[譜面] {measures.Count} 小節を読み込みました");
+        NoteCount = 0;
+        foreach (var m in measures) NoteCount += m.notes.Count;
 
-        if (showIntroCard) phase = Phase.Intro;   // 操作説明を出して、A で始める
+        if (showIntroCard)
+        {
+            phase = Phase.Intro;   // 操作説明を出して、A で始める
+            if (introDemo) StartDemo();   // その間、譜面ではお手本の動きをくり返し見せる
+        }
         else StartSong();
     }
 
@@ -374,6 +421,11 @@ public class RhythmGame : MonoBehaviour
         foreach (float h in (tapLevels && levels != null && levels.Length > 0 ? levels : new[] { 0f, 0.5f, 1f }))
             Shapes.CreateSegment(stage, "Tick", new Vector3(blackLineX - 0.28f, H(h)), new Vector3(blackLineX + 0.18f, H(h)), inkColor, 0.04f, 3);
 
+        // レーンの線（ノーツが乗る高さに、紙の端から端まで）。ノーツより奥に描く
+        if (showLaneLines)
+            foreach (float h in (tapLevels && levels != null && levels.Length > 0 ? levels : new[] { 0f, 0.5f, 1f }))
+                Shapes.CreateSegment(stage, "LaneLine", new Vector3(-20f, H(h)), new Vector3(20f, H(h)), laneLineColor, laneLineWidth, 0);
+
         // 水色の小節線（青の羽ペンと一緒に動く）
         blueLine = new GameObject("BlueBarLine").transform;
         Shapes.CreateSegment(blueLine, "Line", new Vector3(0f, paperTopY), new Vector3(0f, paperBottomY), barLineColor, 0.07f, 2);
@@ -413,10 +465,19 @@ public class RhythmGame : MonoBehaviour
 
         finishStartedAt = -1f;
         reported = false;
-        phase = Phase.Playing;
+        phase = demoMode ? Phase.Intro : Phase.Playing;
+        autoPrevT = double.NegativeInfinity;
+        SongStarted?.Invoke();
 
         StopMusic();
-        if (HasMusic)
+        if (demoMode)
+        {
+            // デモ：曲は鳴らさず、すぐに始める
+            songStartDsp = AudioSettings.dspTime + 0.3;
+            musicEndTime = double.MaxValue;
+            metronomeOn = demoMetronome;
+        }
+        else if (HasMusic)
         {
             // 曲の「最初の1拍目」がゲームの0秒になるように、曲の再生を予約する
             songStartDsp = AudioSettings.dspTime + 0.6 + Math.Max(0.0, firstBeatTime);
@@ -433,13 +494,166 @@ public class RhythmGame : MonoBehaviour
             musicEndTime = double.MaxValue;
             metronomeOn = true;
         }
-        if (metronomeOn) metronome.Begin(songStartDsp, BeatSec, beatsPerMeasure, HasMusic ? 0 : -beatsPerMeasure);
+        if (metronomeOn) metronome.Begin(songStartDsp, BeatSec, beatsPerMeasure, HasMusic || demoMode ? 0 : -beatsPerMeasure);
         else metronome.Stop();
         songTime = AudioSettings.dspTime - songStartDsp;
         prevSongTime = songTime;
     }
 
     bool HasMusic => music != null || accSources.Count > 0;
+
+    // ------------------------------------------------------------------ demo
+
+    bool demoMode;
+    List<MeasureData> fullMeasures;
+    bool loopBackup;
+    double autoPrevT = double.NegativeInfinity;
+    float autoVel;
+
+    /// <summary>開始前に、2小節ぶんのお手本の動きを自動でくり返し見せる</summary>
+    void StartDemo()
+    {
+        var a = PickDemo(demoMeasureA, false);
+        var b = PickDemo(demoMeasureB, true);
+        var list = new List<MeasureData>();
+        if (a != null) list.Add(a);
+        if (b != null && b != a) list.Add(b);
+        if (list.Count == 0) return;
+        fullMeasures = measures;
+        loopBackup = loop;
+        measures = list;
+        loop = true;
+        demoMode = true;
+        SetupDemoCamera();
+        StartSong();
+    }
+
+    [Header("デモ（ポップアップ）")]
+    [Tooltip("画面下の黒い帯の高さ（1080基準）。ポップアップはこれを除いた上の部分の中央に置く")]
+    public float introBottomBand = 104f;
+
+    Camera demoCam;
+    RenderTexture demoRT;
+
+    /// <summary>紙（譜面）の部分だけを映すカメラ。映像はポップアップの中に貼る</summary>
+    void SetupDemoCamera()
+    {
+        var main = Camera.main;
+        if (main == null) return;
+        float halfW = main.orthographicSize * main.aspect;
+        float halfH = (paperTopY - paperBottomY) * 0.5f + 0.08f;
+        int w = 1600, h = Mathf.Max(64, Mathf.RoundToInt(w * halfH / halfW));
+        if (demoRT == null || demoRT.height != h)
+        {
+            if (demoRT != null) demoRT.Release();
+            // ポップアップ（OnGUI）に貼ったときに色が白っぽくならないよう、Linear で作る
+            demoRT = new RenderTexture(w, h, 16, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "DemoRT" };
+        }
+        if (demoCam == null)
+        {
+            var go = new GameObject("DemoCamera");
+            go.transform.SetParent(transform, false);
+            demoCam = go.AddComponent<Camera>();
+            demoCam.orthographic = true;
+            demoCam.clearFlags = CameraClearFlags.SolidColor;
+            demoCam.depth = main.depth - 1;
+        }
+        demoCam.backgroundColor = paperColor;
+        demoCam.orthographicSize = halfH;
+        demoCam.targetTexture = demoRT;
+        demoCam.transform.position = new Vector3(main.transform.position.x, (paperTopY + paperBottomY) * 0.5f, main.transform.position.z);
+        demoCam.enabled = true;
+    }
+
+    void OnDestroy()
+    {
+        if (demoRT != null) demoRT.Release();
+    }
+
+    void EndDemo()
+    {
+        if (!demoMode) return;
+        demoMode = false;
+        if (demoCam != null) demoCam.enabled = false;
+        measures = fullMeasures;
+        loop = loopBackup;
+        metronome.Stop();
+    }
+
+    MeasureData PickDemo(int oneBased, bool wantLong)
+    {
+        if (oneBased > 0 && oneBased <= measures.Count) return measures[oneBased - 1];
+        for (int i = 0; i < measures.Count; i++)
+        {
+            var m = measures[i];
+            if (m.isRest || m.flow || m.notes.Count == 0) continue;
+            if (i + 1 < measures.Count && measures[i + 1].flow) continue;   // 次の小節へ続く長いものは使わない
+            bool hasLong = false, hasTap = false, fits = true;
+            var heights = new HashSet<float>();
+            foreach (var n in m.notes)
+            {
+                if (n.type == NoteType.Long) hasLong = true; else { hasTap = true; heights.Add(n.points[0].y); }
+                foreach (var p in n.points) if (p.x > beatsPerMeasure) fits = false;
+            }
+            if (!fits) continue;
+            if (wantLong && hasLong && hasTap) return m;
+            if (!wantLong && !hasLong && heights.Count >= 2) return m;
+        }
+        // 見つからなければ、ゆるい条件でもう一度
+        for (int i = 0; i < measures.Count; i++)
+        {
+            var m = measures[i];
+            if (m.isRest || m.flow || m.notes.Count == 0) continue;
+            bool hasLong = m.notes.Exists(n => n.type == NoteType.Long);
+            if (hasLong == wantLong) return m;
+        }
+        return null;
+    }
+
+    /// <summary>デモ：ノーツの時間ちょうどにボタンを押し、ロングの間は押しっぱなしにする</summary>
+    void AutoInput(double jt, out bool pressed, out bool held)
+    {
+        pressed = false; held = false;
+        foreach (var g in groups)
+            foreach (var n in g.notes)
+            {
+                if (n.judged) continue;
+                if (n.data.type == NoteType.Tap)
+                {
+                    // デモは画面がカクついても外さないように、時間になったら直接 Perfect にする
+                    if (n.hitTime <= jt) { playerH = n.data.points[0].y; Apply(n, Judge.Perfect, "デモ"); }
+                }
+                else if (jt >= n.hitTime - 0.05 && jt <= n.endTime) held = true;
+            }
+        autoPrevT = jt;
+    }
+
+    /// <summary>デモ：ペンの高さを、次のノーツ（ロング中はその線）に合わせる</summary>
+    void AutoPen(double jt)
+    {
+        NoteView longNow = null, next = null;
+        double nextT = double.MaxValue;
+        foreach (var g in groups)
+            foreach (var n in g.notes)
+            {
+                if (n.judged) continue;
+                if (n.data.type == NoteType.Long && jt >= n.hitTime && jt <= n.endTime) longNow = n;
+                if (n.hitTime >= jt - 0.02 && n.hitTime < nextT) { nextT = n.hitTime; next = n; }
+            }
+        if (longNow != null)
+        {
+            float beat = (float)((jt - longNow.measureStart) / BeatSec);
+            playerH = longNow.data.HeightAt(beat);
+            autoVel = 0f;
+        }
+        else if (next != null)
+        {
+            float target = next.data.points[0].y;
+            // 次のノーツまでの時間に合わせて、間に合うように動かす
+            float time = Mathf.Clamp((float)(nextT - jt) * 0.5f, 0.03f, 0.2f);
+            playerH = Mathf.SmoothDamp(playerH, target, ref autoVel, time, Mathf.Infinity, Time.deltaTime);
+        }
+    }
 
     void StopMusic()
     {
@@ -501,8 +715,8 @@ public class RhythmGame : MonoBehaviour
         phase = Phase.Playing;
     }
 
-    string[] PauseItems => GameProgress.InFlow
-        ? new[] { "つづける", "はじめからやり直す", "メニューへもどる" }
+    string[] PauseItems => GameProgress.InFlow || !string.IsNullOrEmpty(GameProgress.ReturnScene)
+        ? new[] { "つづける", "はじめからやり直す", string.IsNullOrEmpty(GameProgress.ReturnScene) ? "メニューへもどる" : "マップへもどる" }
         : new[] { "つづける", "はじめからやり直す" };
 
     void UpdatePause()
@@ -527,6 +741,12 @@ public class RhythmGame : MonoBehaviour
             perfect = perfect, good = good, miss = miss, maxCombo = maxCombo,
             accuracy = total > 0 ? (perfect + good * 0.5f) / total * 100f : 0f
         };
+        if (StageFinished != null)
+        {
+            phase = Phase.Result;
+            StageFinished(r);
+            return;
+        }
         GameProgress.Finish(r);
     }
 
@@ -534,6 +754,7 @@ public class RhythmGame : MonoBehaviour
 
     void Update()
     {
+        if (metronome != null) metronome.volume = metronomeVolume;   // 再生中に Inspector で変えても反映される
         var gp = Gamepad.current;
         var kb = Keyboard.current;
         hasGamepad = gp != null;
@@ -541,20 +762,25 @@ public class RhythmGame : MonoBehaviour
         if (phase == Phase.Intro)
         {
             if ((gp != null && gp.buttonSouth.wasPressedThisFrame) || (kb != null && (kb.spaceKey.wasPressedThisFrame || kb.enterKey.wasPressedThisFrame)))
+            {
+                EndDemo();
                 StartSong();
-            LayoutTopImage();
-            return;
+                return;
+            }
+            if (!demoMode) { LayoutTopImage(); return; }
+            // デモ中は、下の演奏の処理をそのまま使って自動で弾く
         }
         if (phase == Phase.Paused) { UpdatePause(); LayoutTopImage(); return; }
+        if (phase == Phase.Result) { LayoutTopImage(); return; }   // リザルト中は演奏の入力を受け付けない
 
         // FINISH を出してしばらくしたら、リザルトへ
-        if (finished && GameProgress.InFlow && !reported && Time.unscaledTime - finishStartedAt >= finishSeconds)
+        if (finished && UsesFlow && !reported && Time.unscaledTime - finishStartedAt >= finishSeconds)
         {
             ReportResult();
             return;
         }
 
-        if (((gp != null && gp.startButton.wasPressedThisFrame) || (kb != null && kb.escapeKey.wasPressedThisFrame)) && !finished)
+        if (((gp != null && gp.startButton.wasPressedThisFrame) || (kb != null && kb.escapeKey.wasPressedThisFrame)) && !finished && !demoMode)
         {
             Pause();
             return;
@@ -564,7 +790,7 @@ public class RhythmGame : MonoBehaviour
             StartSong();
             return;
         }
-        if (finished && !GameProgress.InFlow && gp != null && gp.startButton.wasPressedThisFrame)
+        if (finished && !UsesFlow && gp != null && gp.startButton.wasPressedThisFrame)
         {
             StartSong();
             return;
@@ -576,11 +802,17 @@ public class RhythmGame : MonoBehaviour
         prevSongTime = songTime;
 
         ReadInput(gp, kb, out bool pressed, out bool held);
+        if (demoMode) AutoInput(t - inputOffsetMs / 1000.0, out pressed, out held);
 
         int loopIdx = t < 0 ? -1 : (int)Math.Floor(t / loopLen);
         // 曲があるときは、曲の中で最後までプレイしきれない小節は作らず、最後の小節を弾き終えたら終わる
         bool ended = (!loop && loopIdx >= 1) || (noMoreMeasures && t > lastPlayEnd + 0.3);
-        if (ended && !finished) { finished = true; finishStartedAt = Time.unscaledTime; metronome.Stop(); }
+        if (ended && !finished)
+        {
+            finished = true; finishStartedAt = Time.unscaledTime; metronome.Stop();
+            // 原因を追えるように、終わったときの様子を残す
+            Debug.Log($"[RhythmGame] FINISH：曲の時間 {t:0.00} 秒／全体 {loopLen:0.00} 秒／小節 {measures.Count}／最後のプレイ {lastPlayEnd:0.00} 秒／曲の長さ {(musicEndTime > 1e9 ? -1 : musicEndTime):0.00} 秒");
+        }
 
         if (!ended)
         {
@@ -614,6 +846,7 @@ public class RhythmGame : MonoBehaviour
         if (steppedNow) noteMagnetNote = null;          // 段のときは高さの吸着はいらない
         else if (!magnetLocked) ApplyNoteMagnet(jt);
         else noteMagnetNote = null;
+        if (demoMode) AutoPen(jt);
         if (pressed) OnPress(jt);
         UpdateHoldsAndMisses(jt, dt, held);
         UpdatePlayerPen(held);
@@ -693,7 +926,19 @@ public class RhythmGame : MonoBehaviour
     {
         // オーディオの時計に合わせつつ、画面はなめらかに
         double target = AudioSettings.dspTime - songStartDsp;
-        songTime += Time.unscaledDeltaTime;
+        double expected = songTime + Time.unscaledDeltaTime;
+        if (Math.Abs(target - expected) > 0.5)
+        {
+            // オーディオの時計が飛んだ（イヤホンの抜き差しなどで音の出力先が変わったとき、Unity の音の時計がリセットされることがある）。
+            // そのまま使うと一気に曲の最後まで進んで FINISH になってしまうので、ゲームの時間はそのままにして、時計を合わせ直す
+            Debug.LogWarning($"[RhythmGame] オーディオの時計が {target - expected:0.00} 秒ずれたので合わせ直しました（音の出力先が変わった可能性）");
+            songTime = expected;
+            songStartDsp = AudioSettings.dspTime - songTime;
+            if (HasMusic && !demoMode) { StopMusic(); ScheduleMusic(); }   // デモ中は曲を鳴らさない
+            if (metronomeOn) metronome.Begin(songStartDsp, BeatSec, beatsPerMeasure, (int)Math.Ceiling(songTime / BeatSec));
+            return;
+        }
+        songTime = expected;
         double diff = target - songTime;
         if (Math.Abs(diff) > 0.05) songTime = target;
         else songTime += diff * 0.1;
@@ -1427,8 +1672,8 @@ public class RhythmGame : MonoBehaviour
         Color c;
         switch (j)
         {
-            case Judge.Perfect: perfect++; combo++; c = perfectColor; break;
-            case Judge.Good: good++; combo++; c = goodColor; break;
+            case Judge.Perfect: perfect++; combo++; comboPopAt = Time.unscaledTime; c = perfectColor; break;
+            case Judge.Good: good++; combo++; comboPopAt = Time.unscaledTime; c = goodColor; break;
             default: miss++; combo = 0; c = missColor; break;
         }
         maxCombo = Mathf.Max(maxCombo, combo);
@@ -1440,12 +1685,15 @@ public class RhythmGame : MonoBehaviour
         lastJudgeDetail = detail;
         lastJudgeColor = j == Judge.Miss ? Color.gray : new Color(0.75f, 0.5f, 0.05f);
         lastJudgeTime = Time.time;
+        NoteJudged?.Invoke(j == Judge.Perfect ? 0 : j == Judge.Good ? 1 : 2, yellowPen != null ? yellowPen.position : Vector3.zero);
     }
 
     // ------------------------------------------------------------------ HUD
 
     void OnGUI()
     {
+        MelomonyFonts.ApplyToGUI();   // 文字を EB Garamond ＋ しっぽり明朝に
+        if (this.phase == Phase.Result) return;   // リザルト（uGUI）の上に文字を重ねない
         float s = Screen.height / 1080f;
         var st = new GUIStyle(GUI.skin.label) { fontSize = Mathf.RoundToInt(30 * s) };
         st.normal.textColor = Color.black;
@@ -1465,13 +1713,16 @@ public class RhythmGame : MonoBehaviour
             ? $"譜面 {hudMeasureIndex % measures.Count + 1}/{measures.Count} 小節目"
             : "";
         if (this.phase == Phase.Intro) phase = "";
-        GUI.Label(new Rect(40 * s, 30 * s, 1400 * s, 50 * s), $"{stageTitle}　　{phase}   {measureInfo}   {(finished || this.phase == Phase.Intro ? "" : dots)}", st);
+        if (!demoMode)   // デモ中は、上の表示は出さない（ポップアップだけ）
+            GUI.Label(new Rect(40 * s, 30 * s, 1400 * s, 50 * s), $"{stageTitle}　　{phase}   {measureInfo}   {(finished || this.phase == Phase.Intro ? "" : dots)}", st);
 
         var right = new GUIStyle(st) { alignment = TextAnchor.UpperRight, fontSize = Mathf.RoundToInt(26 * s) };
-        GUI.Label(new Rect(Screen.width - 640 * s, 30 * s, 600 * s, 160 * s),
-            $"Perfect {perfect}   Good {good}   Miss {miss}\nコンボ {combo}（最大 {maxCombo}）", right);
+        if (!demoMode)
+            GUI.Label(new Rect(Screen.width - 640 * s, 30 * s, 600 * s, 160 * s),
+                $"Perfect {perfect}   Good {good}   Miss {miss}", right);
+        DrawCombo(s);
 
-        if (Time.time - lastJudgeTime < 0.9f && lastJudgeText.Length > 0)
+        if (showJudgeText && Time.time - lastJudgeTime < 0.9f && lastJudgeText.Length > 0)
         {
             var big = new GUIStyle(st) { fontSize = Mathf.RoundToInt(64 * s), alignment = TextAnchor.UpperCenter, fontStyle = FontStyle.Bold };
             big.normal.textColor = lastJudgeColor;
@@ -1480,7 +1731,7 @@ public class RhythmGame : MonoBehaviour
             GUI.Label(new Rect(0, 215 * s, Screen.width, 40 * s), lastJudgeDetail, small);
         }
 
-        if (finished && !GameProgress.InFlow)
+        if (finished && !UsesFlow)
         {
             int total = perfect + good + miss;
             float acc = total > 0 ? (perfect + good * 0.5f) / total * 100f : 0f;
@@ -1496,12 +1747,36 @@ public class RhythmGame : MonoBehaviour
         GUI.Label(new Rect(0, Screen.height - 70 * s, Screen.width, 50 * s), controls, hint);
 
         // 重ねて出す画面
-        if (this.phase == Phase.Intro)
+        if (this.phase == Phase.Intro && demoMode && demoRT != null)
         {
-            UIKit.Card(1100, 560, out float x, out float y);
+            // ポップアップ：タイトル → 説明 → お手本の動き（譜面を映したものを、くり返し）→ スタート
+            float cw = 1320f, ch = 800f;
+            // 下の黒い帯を除いた、上の部分の中央に置く
+            UIKit.Fill(UIKit.Full, UIKit.Dim);
+            float x = (1920f - cw) * 0.5f;
+            float y = Mathf.Max(0f, (1080f - introBottomBand - ch) * 0.5f);
+            // 紙は中身より横に広げ、左の破れた縁のぶん左へずらす（見た目の左右の余白をそろえる）
+            float cardW = 1415f, cardX = 960f - 600f - 70f - cardW * 0.042f;
+            DrawPaperCard(cardX, y, cardW, ch);
+            UIKit.Label(UIKit.R(x, y + 40, cw, 70), stageTitle, 46, UIKit.Ink, TextAnchor.MiddleCenter, true);
+            UIKit.Label(UIKit.R(x + 110, y + 130, cw - 220, 190), howToPlay, 26, UIKit.Ink, TextAnchor.UpperCenter);
+            float dw = cw - 120f, dh = dw * demoRT.height / (float)demoRT.width;
+            var dr = UIKit.R(x + 60f, y + 340f, dw, dh);
+            GUI.DrawTexture(dr, demoRT, ScaleMode.StretchToFill, false);
+            UIKit.Fill(new Rect(dr.x, dr.y - 3f * s, dr.width, 3f * s), UIKit.Ink);   // 窓のふち（上下）
+            UIKit.Fill(new Rect(dr.x, dr.yMax, dr.width, 3f * s), UIKit.Ink);
+            DrawComboIn(dr, 0f);
+            UIKit.Label(UIKit.R(x, y + 340f + dh + 20f, cw, 40), "お手本の動き", 22, UIKit.Sub, TextAnchor.MiddleCenter);
+            UIKit.Label(UIKit.R(x, y + ch - 90f, cw, 60), "Aボタンを押してスタート", 36, UIKit.Blue, TextAnchor.MiddleCenter, true);
+        }
+        else if (this.phase == Phase.Intro)
+        {
+            UIKit.Fill(UIKit.Full, UIKit.Dim);
+            float x = (1920f - 1100f) * 0.5f, y = (1080f - introBottomBand - 640f) * 0.5f;
+            DrawPaperCard(x, y, 1100f, 640f);
             UIKit.Label(UIKit.R(x + 60, y + 50, 980, 80), stageTitle, 48, UIKit.Ink, TextAnchor.MiddleLeft, true);
             UIKit.Label(UIKit.R(x + 60, y + 150, 980, 280), howToPlay, 30, UIKit.Ink, TextAnchor.UpperLeft);
-            UIKit.Label(UIKit.R(x, y + 460, 1100, 70), "A ではじめる", 36, UIKit.Blue, TextAnchor.MiddleCenter, true);
+            UIKit.Label(UIKit.R(x, y + 460, 1100, 70), "Aボタンを押してスタート", 36, UIKit.Blue, TextAnchor.MiddleCenter, true);
         }
         else if (this.phase == Phase.Paused)
         {
@@ -1510,10 +1785,94 @@ public class RhythmGame : MonoBehaviour
             UIKit.Label(UIKit.R(x, y + 40, 900, 80), "ポーズ", 48, UIKit.Ink, TextAnchor.MiddleCenter, true);
             UIKit.Menu(x + 60, y + 150, 780, items, pauseSel);
         }
-        else if (finished && GameProgress.InFlow)
+        else if (finished && UsesFlow)
         {
             FinishBanner.Draw(Time.unscaledTime - finishStartedAt);
         }
+    }
+
+    Texture2D paperCardTex;
+    bool paperCardTried;
+
+    /// <summary>ポップアップの台紙（手描きの紙 UI_PopupCard）。見つからなければ無地の紙</summary>
+    void DrawPaperCard(float x, float y, float w, float h)
+    {
+        if (!paperCardTried) { paperCardTex = Resources.Load<Texture2D>("UI/UI_PopupCard"); paperCardTried = true; }
+        if (paperCardTex != null) GUI.DrawTexture(UIKit.R(x, y, w, h), paperCardTex, ScaleMode.StretchToFill, true);
+        else
+        {
+            UIKit.Fill(UIKit.R(x, y, w, h), UIKit.Paper);
+            UIKit.Fill(UIKit.R(x, y, w, 8f), UIKit.Ink);
+        }
+    }
+
+    // ------------------------------------------------------------------ combo
+
+    float comboPopAt = -10f;
+    GUIStyle comboNumStyle, comboWordStyle;
+
+    /// <summary>
+    /// 大きな数字と、その下に数字（2桁ぶん）の幅にそろえた「COMBO」。
+    /// 場所は、語り部の線が届く右端と、紙の右端のあいだの余白。
+    /// </summary>
+    void DrawCombo(float s)
+    {
+        if (demoMode) return;   // デモ中はポップアップの窓の中に出す
+        if (!showComboBig || combo < comboMinToShow || finished || phase == Phase.Paused) return;
+        var cam = Camera.main;
+        if (cam == null) return;
+        Vector3 sp = cam.WorldToScreenPoint(ComboWorldPos(cam));
+        DrawComboAt(sp.x, Screen.height - sp.y, s);   // OnGUI は上が 0
+    }
+
+    Vector3 ComboWorldPos(Camera cam)
+    {
+        float halfW = cam.orthographicSize * cam.aspect;
+        float x = comboAutoX ? (blackLineX + measureLength + cam.transform.position.x + halfW) * 0.5f : comboX;
+        return new Vector3(x, comboY, 0f);
+    }
+
+    /// <summary>デモの窓の中にコンボを出す（窓の大きさに合わせて縮める）</summary>
+    void DrawComboIn(Rect r, float unused)
+    {
+        if (!showComboBig || combo < comboMinToShow || demoCam == null) return;
+        var main = Camera.main;
+        if (main == null) return;
+        Vector3 vp = demoCam.WorldToViewportPoint(ComboWorldPos(main));
+        float cx = r.x + vp.x * r.width, cy = r.y + (1f - vp.y) * r.height;
+        // 本番の画面で紙が占める高さに対する、窓の高さの割合で縮める
+        float paperPx = (paperTopY - paperBottomY) / (main.orthographicSize * 2f) * Screen.height;
+        float k = r.height / Mathf.Max(1f, paperPx);
+        DrawComboAt(cx, cy, Screen.height / 1080f * k);
+    }
+
+    void DrawComboAt(float cx, float cy, float s)
+    {
+        // 増えた瞬間に少し大きく
+        float u = Mathf.Clamp01((Time.unscaledTime - comboPopAt) / 0.18f);
+        float pop = 1f + 0.18f * (1f - u) * (1f - u);
+        int numSize = Mathf.Max(8, Mathf.RoundToInt(comboFontSize * s * pop));
+
+        if (comboNumStyle == null) comboNumStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, clipping = TextClipping.Overflow, wordWrap = false };
+        if (comboWordStyle == null) comboWordStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, clipping = TextClipping.Overflow, wordWrap = false };
+        comboNumStyle.font = comboWordStyle.font = GUI.skin.font;
+        comboNumStyle.fontSize = numSize;
+        comboNumStyle.normal.textColor = comboWordStyle.normal.textColor = comboColor;
+
+        // 「COMBO」の幅を、2桁の数字の幅にそろえる
+        Vector2 two = comboNumStyle.CalcSize(new GUIContent("88"));
+        comboWordStyle.fontSize = 100;
+        Vector2 word100 = comboWordStyle.CalcSize(new GUIContent("COMBO"));
+        comboWordStyle.fontSize = Mathf.Max(6, Mathf.RoundToInt(100f * two.x / Mathf.Max(1f, word100.x)));
+        Vector2 word = comboWordStyle.CalcSize(new GUIContent("COMBO"));
+
+        string text = combo.ToString();
+        Vector2 num = comboNumStyle.CalcSize(new GUIContent(text));
+        float gap = -numSize * 0.12f;   // 数字の下の余白を少し詰める
+        float total = num.y + gap + word.y;
+        float top = cy - total * 0.5f;
+        GUI.Label(new Rect(cx - num.x * 0.5f, top, num.x, num.y), text, comboNumStyle);
+        GUI.Label(new Rect(cx - word.x * 0.5f, top + num.y + gap, word.x, word.y), "COMBO", comboWordStyle);
     }
 
     // ------------------------------------------------------------------ sample

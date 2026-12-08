@@ -1,0 +1,36 @@
+// Spine 版のプレイヤーの見た目（ひな形）
+// 使うとき：spine-unity を入れてから、このファイルの名前を PlayerSpineVisual.cs に変える。
+// Player の子の Visual を消して、Spine の SkeletonAnimation の GameObject を子に置き、これを付ける。
+using Spine.Unity;
+using UnityEngine;
+
+public class PlayerSpineVisual : PlayerVisual
+{
+    public SkeletonAnimation skeletonAnimation;
+    [SpineAnimation] public string idleAnimation = "idle";
+    [SpineAnimation] public string walkAnimation = "walk";
+    [Tooltip("元の絵が向いている方向（右向きなら 1、左向きなら -1）")]
+    public int artFacing = 1;
+    [Tooltip("歩きアニメの速さを、移動の速さに合わせる")]
+    public bool scaleWalkSpeed = true;
+
+    string current;
+
+    void Awake()
+    {
+        if (skeletonAnimation == null) skeletonAnimation = GetComponentInChildren<SkeletonAnimation>();
+    }
+
+    public override void SetMotion(float speed01, int facing)
+    {
+        if (skeletonAnimation == null) return;
+        string next = speed01 > 0.05f ? walkAnimation : idleAnimation;
+        if (next != current && !string.IsNullOrEmpty(next))
+        {
+            skeletonAnimation.AnimationState.SetAnimation(0, next, true);
+            current = next;
+        }
+        if (scaleWalkSpeed) skeletonAnimation.timeScale = next == walkAnimation ? Mathf.Max(0.5f, speed01) : 1f;
+        if (facing != 0) skeletonAnimation.Skeleton.ScaleX = facing * artFacing;
+    }
+}

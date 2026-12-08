@@ -86,6 +86,7 @@ public class ResultController : MonoBehaviour
 
     void OnGUI()
     {
+        MelomonyFonts.ApplyToGUI();   // 文字を EB Garamond ＋ しっぽり明朝に
         UIKit.Fill(UIKit.Full, UIKit.Paper);
         var ink = UIKit.Ink;
 

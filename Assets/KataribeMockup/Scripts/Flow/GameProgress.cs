@@ -26,16 +26,37 @@ public static class GameProgress
     public static int Exp;
     public static StageResult LastResult;
 
+    // マップから直接ステージを始めたとき（StageConfig を直接指定する）
+    public static StageConfig Override;
+    public static string CurrentStageId = "stage01";
+    public static string ReturnScene;   // ポーズの「もどる」やリザルトのあとに戻るシーン
+
     // エディタの「再生」をやり直したときに、前回の値が残らないように
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
     static void ResetStatics()
     {
         Setup = null;
         ResetAll();
+        ClearStageLaunch();
     }
 
     public static StageConfig Current =>
+        Override != null ? Override :
         Setup != null && CurrentStage >= 0 && CurrentStage < Setup.stages.Count ? Setup.stages[CurrentStage] : null;
+
+    /// <summary>マップの音楽の断片からステージを始める</summary>
+    public static void StartStageFromMap(StageConfig cfg, string stageId, string returnScene)
+    {
+        Override = cfg;
+        CurrentStageId = string.IsNullOrEmpty(stageId) ? "stage01" : stageId;
+        ReturnScene = returnScene;
+    }
+
+    public static void ClearStageLaunch()
+    {
+        Override = null;
+        ReturnScene = null;
+    }
 
     /// <summary>メニューから始めた流れの中にいるか（ゲーム画面だけを直接再生したときは false）</summary>
     public static bool InFlow => Current != null;
@@ -76,7 +97,8 @@ public static class GameProgress
 
     public static void GoMenu()
     {
-        if (Setup != null) SceneManager.LoadScene(Setup.menuScene);
+        if (!string.IsNullOrEmpty(ReturnScene)) SceneManager.LoadScene(ReturnScene);
+        else if (Setup != null) SceneManager.LoadScene(Setup.menuScene);
     }
 
     public static int RankIndex(int exp)

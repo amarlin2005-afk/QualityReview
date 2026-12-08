@@ -82,6 +82,7 @@ public class MenuController : MonoBehaviour
 
     void OnGUI()
     {
+        MelomonyFonts.ApplyToGUI();   // 文字を EB Garamond ＋ しっぽり明朝に
         UIKit.Fill(UIKit.Full, UIKit.Paper);
         if (setup == null)
         {

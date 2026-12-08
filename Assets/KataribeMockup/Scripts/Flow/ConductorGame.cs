@@ -83,6 +83,7 @@ public class ConductorGame : MonoBehaviour
 
     void OnGUI()
     {
+        MelomonyFonts.ApplyToGUI();   // 文字を EB Garamond ＋ しっぽり明朝に
         UIKit.Fill(UIKit.Full, UIKit.Paper);
         string title = cfg != null ? cfg.stageTitle : "STAGE 3　指揮者編";
         UIKit.Label(UIKit.R(60, 30, 1200, 60), title, 30, UIKit.Ink, TextAnchor.MiddleLeft);
