@@ -102,7 +102,7 @@ public static class MapInput
     {
         var gp = UnityEngine.InputSystem.Gamepad.current;
         var kb = UnityEngine.InputSystem.Keyboard.current;
-        return (gp != null && gp.buttonSouth.wasPressedThisFrame) ||
+        return (gp != null && GamepadLayout.Confirm(gp).wasPressedThisFrame) ||
                (kb != null && (kb.spaceKey.wasPressedThisFrame || kb.enterKey.wasPressedThisFrame));
     }
 
@@ -110,8 +110,17 @@ public static class MapInput
     {
         var gp = UnityEngine.InputSystem.Gamepad.current;
         var kb = UnityEngine.InputSystem.Keyboard.current;
-        return (gp != null && gp.buttonEast.wasPressedThisFrame) ||
+        return (gp != null && GamepadLayout.Back(gp).wasPressedThisFrame) ||
                (kb != null && (kb.backspaceKey.wasPressedThisFrame || kb.escapeKey.wasPressedThisFrame));
+    }
+
+    /// <summary>ダッシュ：B（Switch の下のボタン）か Shift を押している</summary>
+    public static bool DashHeld()
+    {
+        var gp = UnityEngine.InputSystem.Gamepad.current;
+        var kb = UnityEngine.InputSystem.Keyboard.current;
+        return (gp != null && GamepadLayout.Back(gp).isPressed) ||
+               (kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed));
     }
 
     public static bool AnyButtonHeld()

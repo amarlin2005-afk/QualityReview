@@ -1,3 +1,4 @@
+using Spine.Unity;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -1006,6 +1007,10 @@ public static class MelomonySetup
         const float hoverHeight = 1.5f;     // 地面から花の中心までの高さ（エネルギーの花なので宙に浮かせる）
         const float shadowWidth = 0.75f;
         int n = 0;
+        // 花はプレイヤーより手前に描く（プレイヤーで隠れないように）
+        var mp = Object.FindFirstObjectByType<MapPlayer>();
+        var mpSr = mp != null && mp.visual != null ? mp.visual.GetComponentInChildren<Renderer>() : null;
+        int playerOrder = mpSr != null ? mpSr.sortingOrder : 10;
 
         foreach (var f in Object.FindObjectsByType<MusicFragment>(FindObjectsSortMode.None))
         {
@@ -1020,7 +1025,7 @@ public static class MelomonySetup
             Undo.RecordObject(fl.transform, "Melomony");
             fl.sprite = flowerSprite;
             fl.color = Color.white;
-            fl.sortingOrder = order;
+            fl.sortingOrder = Mathf.Max(order, playerOrder + 2);
             if (rootSr != null)
             {
                 Undo.RecordObject(rootSr, "Melomony");
@@ -1208,6 +1213,238 @@ public static class MelomonySetup
             if (!string.IsNullOrEmpty(backTo)) EditorSceneManager.OpenScene(backTo);
         }
         Debug.Log("[Melomony] リズムゲームの上の花を新しい絵にして、ノエルと向き合う位置に置きました（Performer シーン）。");
+    }
+
+    [MenuItem("Melomony/21. マップのBGMを置く（stageBGM をループ再生・マップのシーンで実行）")]
+    static void BuildMapBgm()
+    {
+        if (Object.FindFirstObjectByType<MapFlow>() == null) { Debug.LogWarning("[Melomony] Map シーンで実行してください"); return; }
+        AudioClip clip = null;
+        foreach (var g in AssetDatabase.FindAssets("stageBGM t:AudioClip"))
+        {
+            var path = AssetDatabase.GUIDToAssetPath(g);
+            if (System.IO.Path.GetFileNameWithoutExtension(path) == "stageBGM") { clip = AssetDatabase.LoadAssetAtPath<AudioClip>(path); break; }
+        }
+        if (clip == null) { Debug.LogWarning("[Melomony] stageBGM が見つかりません"); return; }
+
+        var go = GameObject.Find("MapBGM");
+        if (go == null)
+        {
+            go = new GameObject("MapBGM");
+            Undo.RegisterCreatedObjectUndo(go, "Melomony");
+        }
+        var src = go.GetComponent<AudioSource>();
+        if (src == null) src = Undo.AddComponent<AudioSource>(go);
+        Undo.RecordObject(src, "Melomony");
+        src.clip = clip;
+        src.loop = true;
+        src.playOnAwake = true;
+        src.volume = 0.6f;
+        src.spatialBlend = 0f;
+        EditorSceneManager.MarkSceneDirty(go.scene);
+        Selection.activeGameObject = go;
+        Debug.Log("[Melomony] マップのBGM（stageBGM・ループ）を置きました。音量は MapBGM の AudioSource で変えられます。シーンを保存してください。");
+    }
+
+    [MenuItem("Melomony/ビルド：Mac用（Builds/Mac/Melomony.app）")]
+    static void BuildMac()
+    {
+        if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+        var scenes = new System.Collections.Generic.List<string>();
+        foreach (var sc in EditorBuildSettings.scenes) if (sc.enabled) scenes.Add(sc.path);
+        if (scenes.Count == 0) { Debug.LogWarning("[Melomony] Build Settings にシーンが入っていません"); return; }
+        var opt = new BuildPlayerOptions
+        {
+            scenes = scenes.ToArray(),
+            locationPathName = "Builds/Mac/Melomony.app",
+            target = BuildTarget.StandaloneOSX,
+            options = BuildOptions.None,
+        };
+        var report = BuildPipeline.BuildPlayer(opt);
+        var sum = report.summary;
+        if (sum.result == UnityEditor.Build.Reporting.BuildResult.Succeeded)
+            Debug.Log($"[Melomony] ビルド成功：{System.IO.Path.GetFullPath(opt.locationPathName)}（{sum.totalSize / (1024 * 1024)} MB・{sum.totalTime.TotalSeconds:0} 秒）シーン：{string.Join(", ", scenes)}");
+        else
+            Debug.LogError($"[Melomony] ビルド失敗：{sum.result}（エラー {sum.totalErrors} 件）");
+    }
+
+    [MenuItem("Melomony/22. リザルト（STAGE CLEAR）を手描きの紙にする")]
+    static void ResultPaperCard()
+    {
+        var sprite = FindSprite("UI_PopupCard");
+        if (sprite == null) { Debug.LogWarning("[Melomony] UI_PopupCard の画像が見つかりません"); return; }
+        var ui = Object.FindFirstObjectByType<ResultOverlayUI>(FindObjectsInactive.Include);
+        string backTo = null;
+        if (ui == null)
+        {
+            if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+            string performer = null;
+            foreach (var g in AssetDatabase.FindAssets("Performer t:Scene"))
+            {
+                var path = AssetDatabase.GUIDToAssetPath(g);
+                if (System.IO.Path.GetFileNameWithoutExtension(path) == "Performer") { performer = path; break; }
+            }
+            if (performer == null) { Debug.LogWarning("[Melomony] Performer シーンが見つかりません"); return; }
+            backTo = UnityEngine.SceneManagement.SceneManager.GetActiveScene().path;
+            EditorSceneManager.OpenScene(performer);
+            ui = Object.FindFirstObjectByType<ResultOverlayUI>(FindObjectsInactive.Include);
+            if (ui == null) { Debug.LogWarning("[Melomony] リザルトが見つかりません（先にメニュー2）"); return; }
+        }
+        var root = ui.root != null ? ui.root.transform : ui.transform;
+        var cardT = root.Find("Card");
+        if (cardT == null) { Debug.LogWarning("[Melomony] リザルトの Card が見つかりません"); return; }
+        var brown = new Color(0.235f, 0.196f, 0.196f, 1f);
+
+        var card = cardT.GetComponent<Image>();
+        Undo.RecordObject(card, "Melomony");
+        Undo.RecordObject(card.rectTransform, "Melomony");
+        card.sprite = sprite;
+        card.color = Color.white;
+        card.preserveAspect = true;
+        float W = 1150f, H = W * sprite.rect.height / Mathf.Max(1f, sprite.rect.width);
+        card.rectTransform.sizeDelta = new Vector2(W, H);
+        var top = cardT.Find("TopLine");
+        if (top != null) { Undo.RecordObject(top.gameObject, "Melomony"); top.gameObject.SetActive(false); }
+
+        // 左の破れた縁のぶん、中身を少し右へ。文字はブラウンでそろえる
+        foreach (var t in new[] { ui.headingText, ui.scoreText, ui.clearCountText, ui.returnText })
+        {
+            if (t == null) continue;
+            Undo.RecordObject(t, "Melomony");
+            Undo.RecordObject(t.rectTransform, "Melomony");
+            var p = t.rectTransform.anchoredPosition;
+            t.rectTransform.anchoredPosition = new Vector2(28f, p.y);
+            t.color = brown;
+            t.fontStyle = FontStyle.Normal;
+        }
+        if (ui.headingText != null) ui.headingText.rectTransform.anchoredPosition = new Vector2(28f, -100f);
+        if (ui.returnText != null) ui.returnText.rectTransform.anchoredPosition = new Vector2(28f, 80f);
+        if (ui.clearCountText != null) ui.clearCountText.rectTransform.anchoredPosition = new Vector2(28f, 170f);
+
+        EditorSceneManager.MarkSceneDirty(cardT.gameObject.scene);
+        if (backTo != null)
+        {
+            EditorSceneManager.SaveScene(cardT.gameObject.scene);
+            if (!string.IsNullOrEmpty(backTo)) EditorSceneManager.OpenScene(backTo);
+        }
+        Debug.Log("[Melomony] リザルト（STAGE CLEAR）を手描きの紙にしました（Performer シーン）。");
+    }
+
+    [MenuItem("Melomony/23. 効果音の音量を入れ替える（Perfect と Good の音を入れ替えたとき）")]
+    static void SwapSfxVolumes()
+    {
+        var rg = Object.FindFirstObjectByType<RhythmGame>();
+        if (rg == null) { Debug.LogWarning("[Melomony] Performer シーンで実行してください"); return; }
+        Undo.RecordObject(rg, "Melomony");
+        (rg.perfectSfxVolume, rg.goodSfxVolume) = (rg.goodSfxVolume, rg.perfectSfxVolume);
+        EditorSceneManager.MarkSceneDirty(rg.gameObject.scene);
+        Debug.Log($"[Melomony] 効果音の音量を入れ替えました（Perfect {rg.perfectSfxVolume:0.###}／Good {rg.goodSfxVolume:0.###}）。シーンを保存してください。");
+    }
+
+    static SkeletonDataAsset FindNoelSpine()
+    {
+        foreach (var g in AssetDatabase.FindAssets("noel_SkeletonData t:SkeletonDataAsset"))
+        {
+            var a = AssetDatabase.LoadAssetAtPath<SkeletonDataAsset>(AssetDatabase.GUIDToAssetPath(g));
+            if (a != null) return a;
+        }
+        return null;
+    }
+
+    [MenuItem("Melomony/24. マップのプレイヤーを Spine のノエルにする（walk・idle）")]
+    static void PlayerToSpine()
+    {
+        var data = FindNoelSpine();
+        if (data == null) { Debug.LogWarning("[Melomony] noel_SkeletonData が見つかりません（Spine の書き出しを入れてください）"); return; }
+        var player = Object.FindFirstObjectByType<MapPlayer>();
+        if (player == null) { Debug.LogWarning("[Melomony] Map シーンで実行してください"); return; }
+
+        // いまの見た目（1枚絵）の高さ・描く順番・向きを引き継ぐ
+        float height = 2.6f; int order = 10; int artFacing = 1;
+        var old = player.visual as PlayerSpriteVisual;
+        if (old != null)
+        {
+            var sr = old.GetComponentInChildren<SpriteRenderer>(true);
+            if (sr != null && sr.sprite != null) { height = sr.bounds.size.y; order = sr.sortingOrder; }
+            artFacing = old.artFacing;
+        }
+
+        var existing = player.transform.Find("NoelSpine");
+        GameObject go;
+        if (existing != null) go = existing.gameObject;
+        else
+        {
+            var comps = SkeletonAnimation.NewSkeletonAnimationGameObject(data);
+            go = comps.skeletonAnimation.gameObject;
+            go.name = "NoelSpine";
+            Undo.RegisterCreatedObjectUndo(go, "Melomony");
+            go.transform.SetParent(player.transform, false);
+        }
+        var anim = go.GetComponent<SkeletonAnimation>();
+        Undo.RecordObject(anim, "Melomony");
+        anim.loop = true;
+        anim.AnimationName = "idle";
+
+        var sd = data.GetSkeletonData(true);
+        float world = sd.Height * data.scale;
+        float parentY = Mathf.Max(0.0001f, Mathf.Abs(player.transform.lossyScale.y));
+        float k = height / Mathf.Max(0.0001f, world) / parentY;
+        Undo.RecordObject(go.transform, "Melomony");
+        go.transform.localScale = new Vector3(k, k, 1f);
+        go.transform.localPosition = new Vector3(0f, -sd.Y * data.scale * k, 0f);   // 足もと＝Player の位置
+        go.transform.localRotation = Quaternion.identity;
+        var mr = go.GetComponent<MeshRenderer>();
+        if (mr != null) { Undo.RecordObject(mr, "Melomony"); mr.sortingOrder = order; }
+
+        var vis = go.GetComponent<PlayerSpineVisual>();
+        if (vis == null) vis = Undo.AddComponent<PlayerSpineVisual>(go);
+        Undo.RecordObject(vis, "Melomony");
+        vis.skeletonAnimation = anim;
+        vis.idleAnimation = "idle";
+        vis.walkAnimation = "walk";
+        vis.artFacing = artFacing;
+
+        if (old != null) { Undo.RecordObject(old.gameObject, "Melomony"); old.gameObject.SetActive(false); }
+        Undo.RecordObject(player, "Melomony");
+        player.visual = vis;
+
+        EditorSceneManager.MarkSceneDirty(player.gameObject.scene);
+        Selection.activeGameObject = go;
+        Debug.Log($"[Melomony] マップのプレイヤーを Spine のノエルにしました（高さ {height:0.00}・描く順番 {order}）。シーンを保存してください。");
+    }
+
+    [MenuItem("Melomony/25. リズムゲームの上のノエルを Spine にする（idle_rhythm）")]
+    static void VignetteNoelToSpine()
+    {
+        var data = FindNoelSpine();
+        if (data == null) { Debug.LogWarning("[Melomony] noel_SkeletonData が見つかりません"); return; }
+        var v = Object.FindFirstObjectByType<RhythmVignette>();
+        string backTo = null;
+        if (v == null)
+        {
+            if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+            string performer = null;
+            foreach (var g in AssetDatabase.FindAssets("Performer t:Scene"))
+            {
+                var path = AssetDatabase.GUIDToAssetPath(g);
+                if (System.IO.Path.GetFileNameWithoutExtension(path) == "Performer") { performer = path; break; }
+            }
+            if (performer == null) { Debug.LogWarning("[Melomony] Performer シーンが見つかりません"); return; }
+            backTo = UnityEngine.SceneManagement.SceneManager.GetActiveScene().path;
+            EditorSceneManager.OpenScene(performer);
+            v = Object.FindFirstObjectByType<RhythmVignette>();
+            if (v == null) { Debug.LogWarning("[Melomony] RhythmVignette がありません（先にメニュー12）"); return; }
+        }
+        Undo.RecordObject(v, "Melomony");
+        v.noelSpine = data;
+        v.noelAnimation = "idle_rhythm";
+        EditorSceneManager.MarkSceneDirty(v.gameObject.scene);
+        if (backTo != null)
+        {
+            EditorSceneManager.SaveScene(v.gameObject.scene);
+            if (!string.IsNullOrEmpty(backTo)) EditorSceneManager.OpenScene(backTo);
+        }
+        Debug.Log("[Melomony] リズムゲームの上のノエルを Spine（idle_rhythm）にしました（Performer シーン）。");
     }
 
     [MenuItem("Melomony/シーンを開く：Map")]

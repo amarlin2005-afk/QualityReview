@@ -10,6 +10,10 @@ public class MapPlayer : MonoBehaviour
 {
     [Tooltip("歩く速さ（1秒あたりのワールド単位）")]
     public float speed = 4f;
+    [Tooltip("B（Shift）を押しながら移動したときの速さの倍率。歩きのアニメもこの倍率で早回しになる")]
+    public float dashMultiplier = 1.8f;
+    [Tooltip("歩き⇔ダッシュの切り替えにかかる秒数")]
+    public float dashBlendTime = 0.15f;
     [Tooltip("見た目（Player の子の Visual）。1枚絵でも Spine でも、ここを差し替えるだけ。空なら子から探す")]
     public PlayerVisual visual;
     [Tooltip("任意：歩き・待機のアニメーション")]
@@ -37,6 +41,7 @@ public class MapPlayer : MonoBehaviour
     Rigidbody2D rb;
     Vector3 baseScale = Vector3.one;
     Vector2 input;
+    float speedMul = 1f;   // ダッシュ中は dashMultiplier に近づく
     Vector2 lastDir = Vector2.down;
     bool hasSpeed, hasMoveX, hasMoveY;
 
@@ -88,7 +93,7 @@ public class MapPlayer : MonoBehaviour
     void FixedUpdate()
     {
         if (path != null && path.IsValid) { WalkOnPath(); return; }
-        rb.linearVelocity = input * speed;
+        rb.linearVelocity = input * speed * speedMul;
         if (leftEnd != null || rightEnd != null)
         {
             // 自分で置いた端の目印を優先する
@@ -120,7 +125,7 @@ public class MapPlayer : MonoBehaviour
     void WalkOnPath()
     {
         var p = rb.position;
-        float vx = input.x * speed;
+        float vx = input.x * speed * speedMul;
         if (keepSpeedOnSlope)
         {
             float slope = path.SlopeAt(p.x);
@@ -137,6 +142,11 @@ public class MapPlayer : MonoBehaviour
 
     void Update()
     {
+        // ダッシュ：移動しながら B（Shift）を押しているあいだ速くなる
+        bool dash = input.sqrMagnitude > 0.04f && MapInput.DashHeld();
+        float target = dash ? Mathf.Max(1f, dashMultiplier) : 1f;
+        speedMul = Mathf.MoveTowards(speedMul, target, Time.deltaTime * Mathf.Max(0.5f, dashMultiplier - 1f) / Mathf.Max(0.01f, dashBlendTime));
+
         if (animator != null)
         {
             if (hasSpeed) animator.SetFloat("Speed", input.magnitude);
@@ -146,7 +156,7 @@ public class MapPlayer : MonoBehaviour
         if (visual != null)
         {
             int dir = input.x > 0.1f ? 1 : input.x < -0.1f ? -1 : 0;
-            visual.SetMotion(input.magnitude, dir);
+            visual.SetMotion(input.magnitude * speedMul, dir);
         }
         else if (spriteRenderer != null && flipXWhenMovingLeft && Mathf.Abs(input.x) > 0.1f)
             spriteRenderer.flipX = input.x < 0f;

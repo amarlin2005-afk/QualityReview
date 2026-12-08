@@ -115,8 +115,8 @@ public class MenuNav
             stickMoved = gp.leftStick.ReadValue().magnitude > 0.5f || gp.rightStick.ReadValue().magnitude > 0.5f;
             if (gp.dpad.up.isPressed) y = 1f;
             if (gp.dpad.down.isPressed) y = -1f;
-            Confirm |= gp.buttonSouth.wasPressedThisFrame;
-            Back |= gp.buttonEast.wasPressedThisFrame;
+            Confirm |= GamepadLayout.Confirm(gp).wasPressedThisFrame;
+            Back |= GamepadLayout.Back(gp).wasPressedThisFrame;
             Pause |= gp.startButton.wasPressedThisFrame;
         }
         if (kb != null)

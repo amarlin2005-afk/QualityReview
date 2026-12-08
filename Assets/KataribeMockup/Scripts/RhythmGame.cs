@@ -25,6 +25,13 @@ public class RhythmGame : MonoBehaviour
         public NoteData data;
         public GameObject go;
         public LineRenderer outer, inner;
+        public SpriteRenderer flower;   // 単発ノート：手描きの花（2枚をパラパラ切り替える）／ロング：始点の花
+        public SpriteRenderer capEnd;   // ロング：終点の花（書き終わったら出る）
+        public int phase;
+        public float vanishAt = -1f;    // 判定後、花が消え始めた時刻（-1＝まだ）
+        public bool vanishGrow;         // 消えるときに少し大きくなる（Perfect / Good）
+        public Vector3 flowerScale, capScale;
+        public Color judgeColor;
         public float[] sampleBeats;
         public Vector3[] samplePts;
         public double measureStart, hitTime, endTime;
@@ -32,6 +39,11 @@ public class RhythmGame : MonoBehaviour
         public float drawnBeat;    // 青の羽ペンがどこまで書いたか（ロング）
         public float[] cumLen;     // 始点からの線の長さ（ロング）
         public float holdOk, holdTotal;
+        public bool headDone;
+        public float headVanishAt;
+        public Vector3 headScale;           // ロング：始点のタイミング判定をしたか
+        public int headJudge = -1;      // 0 Perfect / 1 Good / 2 Miss
+        public double releaseTime = -1; // ロング：終点の手前で離した時刻
     }
 
     class MeasureGroup
@@ -250,6 +262,232 @@ public class RhythmGame : MonoBehaviour
     public Color goodColor = new Color(0.98f, 0.84f, 0.50f);
     public Color missColor = new Color(0.72f, 0.72f, 0.72f);
     public float tapRadius = 0.32f;
+    [Header("単発ノートの見た目（Resources/Notes/Note_Flower_1, 2 … があれば花にする）")]
+    public bool useFlowerNotes = true;
+    [Tooltip("1秒に何回絵を切り替えるか")]
+    public float noteFlipFps = 5f;
+    [Tooltip("花の大きさ（元の丸の直径の何倍か）")]
+    public float flowerNoteScale = 1.35f;
+    Sprite[] noteFrames;
+    bool noteFramesTried;
+
+    [Header("成功したときのアニメーション（Resources/Effects/Hit_01… と HitMono_01…）")]
+    public float hitEffectFps = 10f;
+    [Tooltip("アニメーションの絵の横幅（ワールド単位）")]
+    public float hitEffectWidth = 3.2f;
+    [Tooltip("1枚目のキラキラの中心が、絵のどこにあるか（左下 0,0 〜 右上 1,1）")]
+    public Vector2 hitEffectPivot = new Vector2(0.5f, 0.1908f);
+    [Tooltip("判定のあと、花が消えるまでの秒数")]
+    public float flowerVanishTime = 0.3f;
+    [Tooltip("消えるときにどこまで大きくなるか")]
+    public float flowerVanishScale = 1.25f;
+    [Header("判定の効果音（Resources/SFX/SFX_Perfect・SFX_Good）")]
+    [Range(0f, 1f)] public float hitSfxVolume = 0.6f;
+    [Tooltip("Perfect の音だけの音量（全体の音量にかけ算）")]
+    [Range(0f, 1f)] public float perfectSfxVolume = 0.45f;
+    [Tooltip("Good の音だけの音量（全体の音量にかけ算）")]
+    [Range(0f, 1f)] public float goodSfxVolume = 0.75f;
+    AudioSource sfxSource;
+    AudioClip sfxPerfect, sfxGood;
+    bool sfxTried;
+
+    void PlayHitSfx(Judge j)
+    {
+        if (demoMode || j == Judge.Miss) return;   // デモ中は鳴らさない
+        if (!sfxTried)
+        {
+            sfxPerfect = Resources.Load<AudioClip>("SFX/SFX_Perfect");
+            sfxGood = Resources.Load<AudioClip>("SFX/SFX_Good");
+            sfxTried = true;
+        }
+        var clip = j == Judge.Perfect ? sfxPerfect : sfxGood;
+        if (clip == null) return;
+        if (sfxSource == null)
+        {
+            sfxSource = gameObject.AddComponent<AudioSource>();
+            sfxSource.playOnAwake = false;
+            sfxSource.spatialBlend = 0f;
+        }
+        sfxSource.PlayOneShot(clip, hitSfxVolume * (j == Judge.Perfect ? perfectSfxVolume : goodSfxVolume));
+    }
+
+    [Tooltip("画面上の確認用の文字（お手本のターン・小節・Perfect/Good/Miss の数）を出す")]
+    public bool showDebugHud = false;
+    [Tooltip("成功アニメーションの最後のコマの絵が、アニメーションの絵のどこにあるか（左下 0,0 〜 右上 1,1）")]
+    public Vector2 hitEffectEndPoint = new Vector2(0.587f, 0.92f);
+
+    /// <summary>成功アニメーションが終わるまでの秒数</summary>
+    public float HitEffectDuration
+    {
+        get
+        {
+            if (!hitTried) { hitColor = LoadHit("Hit"); hitMono = LoadHit("HitMono"); hitTried = true; }
+            int n = hitColor != null ? hitColor.Length : 6;
+            return n / Mathf.Max(0.1f, hitEffectFps);
+        }
+    }
+
+    /// <summary>成功アニメーションが最後にたどり着く場所（ワールド）。hitPos は叩いた場所</summary>
+    public Vector3 HitEffectEnd(Vector3 hitPos)
+    {
+        if (!hitTried) { hitColor = LoadHit("Hit"); hitMono = LoadHit("HitMono"); hitTried = true; }
+        float aspect = 655f / 400f;
+        if (hitColor != null && hitColor.Length > 0) aspect = hitColor[0].rect.height / Mathf.Max(1f, hitColor[0].rect.width);
+        float w = hitEffectWidth, h = w * aspect;
+        return new Vector3(blackLineX + (hitEffectEndPoint.x - hitEffectPivot.x) * w,
+                           hitPos.y + (hitEffectEndPoint.y - hitEffectPivot.y) * h, hitPos.z);
+    }
+
+    [Tooltip("ロングの帯を、始点・終点の花の中に入らないように切る半径（花の大きさの何倍か）")]
+    public float longCapTrim = 0.38f;
+    Sprite[] hitColor, hitMono;
+    bool hitTried;
+    class HitFx { public SpriteRenderer sr; public Sprite[] frames; public float start; }
+    readonly List<HitFx> hitFx = new List<HitFx>();
+
+    Sprite[] LoadHit(string prefix)
+    {
+        var list = new List<Sprite>();
+        for (int i = 1; i <= 30; i++)
+        {
+            var tex = Resources.Load<Texture2D>($"Effects/{prefix}_{i:00}");
+            if (tex == null) break;
+            list.Add(Sprite.Create(tex, new Rect(0, 0, tex.width, tex.height), hitEffectPivot, tex.width / Mathf.Max(0.01f, hitEffectWidth)));
+        }
+        return list.Count > 0 ? list.ToArray() : null;
+    }
+
+    void SpawnHit(Judge j, Vector3 pos, Transform parent)
+    {
+        if (!hitTried) { hitColor = LoadHit("Hit"); hitMono = LoadHit("HitMono"); hitTried = true; }
+        var frames = j == Judge.Perfect ? hitColor : hitMono;
+        if (frames == null) return;
+        HitFx fx = null;
+        foreach (var f in hitFx) if (f.sr == null || !f.sr.gameObject.activeSelf) { fx = f; break; }
+        if (fx == null || fx.sr == null)
+        {
+            if (fx != null) hitFx.Remove(fx);
+            fx = new HitFx { sr = new GameObject("HitFx").AddComponent<SpriteRenderer>() };
+            fx.sr.sortingOrder = 8;
+            hitFx.Add(fx);
+        }
+        fx.sr.transform.SetParent(parent, true);
+        fx.sr.transform.position = pos;
+        fx.sr.transform.localRotation = Quaternion.identity;
+        fx.sr.transform.localScale = Vector3.one;
+        fx.frames = frames;
+        fx.sr.sprite = frames[0];
+        fx.start = Time.time;
+        fx.sr.gameObject.SetActive(true);
+    }
+
+    void UpdateHitFx()
+    {
+        foreach (var fx in hitFx)
+        {
+            if (fx.sr == null || !fx.sr.gameObject.activeSelf) continue;
+            int i = Mathf.FloorToInt((Time.time - fx.start) * hitEffectFps);
+            if (i >= fx.frames.Length) { fx.sr.gameObject.SetActive(false); continue; }
+            fx.sr.sprite = fx.frames[i];
+        }
+    }
+
+    /// <summary>判定したら花を消し始める。成功ならアニメーションも出す</summary>
+    void StartVanish(NoteView n, Judge j)
+    {
+        var target = n.capEnd != null ? n.capEnd : n.flower;   // ロングは終点で判定
+        if (target == null) return;
+        // アニメーションは紙と一緒に流さず、プレイヤーの線（黒い線）の上で固定して再生する
+        if (j != Judge.Miss)
+        {
+            var p = target.transform.position;
+            SpawnHit(j, new Vector3(blackLineX, p.y, p.z), transform);
+        }
+        n.vanishAt = Time.time;
+        n.vanishGrow = j != Judge.Miss;
+        if (n.flower != null) n.flowerScale = n.flower.transform.localScale;
+        if (n.capEnd != null) { n.capScale = n.capEnd.transform.localScale; n.capEnd.enabled = true; }
+    }
+
+    void UpdateVanish(NoteView n)
+    {
+        float u = Mathf.Clamp01((Time.time - n.vanishAt) / Mathf.Max(0.01f, flowerVanishTime));
+        float e = 1f - (1f - u) * (1f - u);
+        float k = n.vanishGrow ? Mathf.Lerp(1f, flowerVanishScale, e) : 1f;
+        if (n.flower != null)
+        {
+            n.flower.transform.localScale = n.flowerScale * k;
+            var c = n.flower.color; c.a = 1f - e; n.flower.color = c;
+        }
+        if (n.capEnd != null)
+        {
+            n.capEnd.transform.localScale = n.capScale * k;
+            var c = n.capEnd.color; c.a = 1f - e; n.capEnd.color = c;
+        }
+        // ロングの帯も、花と一緒にフェードで消える
+        if (n.data.type == NoteType.Long && n.outer != null)
+        {
+            Shapes.SetColor(n.outer, WithAlpha(n.judgeColor, n.judgeColor.a * (1f - e)));
+            if (n.inner != null) Shapes.SetColor(n.inner, WithAlpha(paperColor, 1f - e));
+        }
+    }
+
+    Sprite[] NoteFrames()
+    {
+        if (noteFramesTried) return noteFrames;
+        noteFramesTried = true;
+        var list = new List<Sprite>();
+        for (int i = 1; i <= 8; i++)
+        {
+            var tex = Resources.Load<Texture2D>("Notes/Note_Flower_" + i);
+            if (tex == null) break;
+            list.Add(Sprite.Create(tex, new Rect(0, 0, tex.width, tex.height), new Vector2(0.5f, 0.5f), tex.width));
+        }
+        noteFrames = list.Count > 0 ? list.ToArray() : null;
+        return noteFrames;
+    }
+
+    SpriteRenderer MakeNoteFlower(Transform parent, string name, Vector3 localPos, int order)
+    {
+        var sr = new GameObject(name).AddComponent<SpriteRenderer>();
+        sr.transform.SetParent(parent, false);
+        sr.transform.localPosition = localPos;
+        sr.sprite = noteFrames[0];
+        sr.color = inkColor;
+        sr.sortingOrder = order;
+        float size = tapRadius * 2f * flowerNoteScale;   // 絵は1単位の正方形
+        sr.transform.localScale = new Vector3(size, size, 1f);
+        sr.transform.localRotation = Quaternion.Euler(0f, 0f, UnityEngine.Random.Range(-25f, 25f));
+        return sr;
+    }
+
+    void SetNoteColor(NoteView n, Color c)
+    {
+        if (n.vanishAt < 0f)
+        {
+            if (n.flower != null) n.flower.color = c;
+            if (n.capEnd != null) n.capEnd.color = c;
+        }
+        if (n.outer != null) Shapes.SetColor(n.outer, c);
+    }
+
+    void LateUpdate()
+    {
+        UpdateHitFx();
+        UpdateHeadVanish();
+        foreach (var g in groups)
+            foreach (var n in g.notes)
+                if (n.vanishAt >= 0f && n.go.activeSelf) UpdateVanish(n);
+        if (noteFrames == null || noteFrames.Length < 2) return;
+        int f = Mathf.FloorToInt(Time.time * noteFlipFps);
+        foreach (var g in groups)
+            foreach (var n in g.notes)
+                if (n.go.activeSelf)
+                {
+                    if (n.flower != null) n.flower.sprite = noteFrames[(f + n.phase) % noteFrames.Length];
+                    if (n.capEnd != null) n.capEnd.sprite = noteFrames[(f + n.phase + 1) % noteFrames.Length];
+                }
+    }
     public float longWidth = 0.55f;
 
     // --- 状態 ---
@@ -623,7 +861,11 @@ public class RhythmGame : MonoBehaviour
                     // デモは画面がカクついても外さないように、時間になったら直接 Perfect にする
                     if (n.hitTime <= jt) { playerH = n.data.points[0].y; Apply(n, Judge.Perfect, "デモ"); }
                 }
-                else if (jt >= n.hitTime - 0.05 && jt <= n.endTime) held = true;
+                else
+                {
+                    if (jt >= n.hitTime - 0.05 && jt <= n.endTime) held = true;
+                    if (!n.headDone && n.hitTime <= jt) HeadJudge(n, Judge.Perfect);
+                }
             }
         autoPrevT = jt;
     }
@@ -761,7 +1003,7 @@ public class RhythmGame : MonoBehaviour
 
         if (phase == Phase.Intro)
         {
-            if ((gp != null && gp.buttonSouth.wasPressedThisFrame) || (kb != null && (kb.spaceKey.wasPressedThisFrame || kb.enterKey.wasPressedThisFrame)))
+            if ((gp != null && GamepadLayout.Confirm(gp).wasPressedThisFrame) || (kb != null && (kb.spaceKey.wasPressedThisFrame || kb.enterKey.wasPressedThisFrame)))
             {
                 EndDemo();
                 StartSong();
@@ -961,8 +1203,8 @@ public class RhythmGame : MonoBehaviour
                 rawStickSign = Mathf.Sign(rawY) == Mathf.Sign(procY) ? 1f : -1f;
             stickY = Mathf.Clamp(rawY * rawStickSign, -1f, 1f);
             if (invertStick) stickY = -stickY;
-            pressed |= gp.buttonSouth.wasPressedThisFrame;
-            held |= gp.buttonSouth.isPressed;
+            pressed |= GamepadLayout.Confirm(gp).wasPressedThisFrame;
+            held |= GamepadLayout.Confirm(gp).isPressed;
             if (shoulderButtons)
             {
                 // L / R（LB / RB）：交互に押すと「たかたか」が楽
@@ -1234,7 +1476,14 @@ public class RhythmGame : MonoBehaviour
         if (d.type == NoteType.Tap)
         {
             n.go.transform.localPosition = new Vector3(BeatToX(d.StartBeat), H(d.points[0].y), 0f);
-            n.outer = Shapes.CreateCircle(n.go.transform, "Ring", tapRadius, inkColor, 0.1f, 5);
+            var frames = useFlowerNotes ? NoteFrames() : null;
+            if (frames != null)
+            {
+                n.flower = MakeNoteFlower(n.go.transform, "Flower", Vector3.zero, 5);
+                n.phase = UnityEngine.Random.Range(0, frames.Length);
+            }
+            else
+                n.outer = Shapes.CreateCircle(n.go.transform, "Ring", tapRadius, inkColor, 0.1f, 5);
         }
         else
         {
@@ -1254,6 +1503,15 @@ public class RhythmGame : MonoBehaviour
             // 黒い太線の上に白い細線を重ねて「縁取りの帯」に見せる
             n.outer = Shapes.CreateLine(n.go.transform, "Outer", inkColor, longWidth, 5);
             n.inner = Shapes.CreateLine(n.go.transform, "Inner", paperColor, longWidth - 0.16f, 6);
+
+            // 始点と終点は花にする（終点は書き終わったら出る）
+            if (useFlowerNotes && NoteFrames() != null)
+            {
+                n.flower = MakeNoteFlower(n.go.transform, "StartFlower", n.samplePts[0], 7);
+                n.capEnd = MakeNoteFlower(n.go.transform, "EndFlower", n.samplePts[count - 1], 7);
+                n.capEnd.enabled = false;
+                n.phase = UnityEngine.Random.Range(0, noteFrames.Length);
+            }
         }
 
         n.go.SetActive(false);   // 青の羽ペンが通ったら現れる
@@ -1305,7 +1563,7 @@ public class RhythmGame : MonoBehaviour
         double t = songTime;
         if (n.data.type == NoteType.Tap)
         {
-            Shapes.SetColor(n.outer, WithAlpha(inkColor, InkAlpha(n.hitTime - t)));
+            SetNoteColor(n, WithAlpha(inkColor, InkAlpha(n.hitTime - t)));
             return;
         }
         // ロング：線の場所ごとに「そこを叩く時間」までの残りで濃さを変える
@@ -1343,6 +1601,8 @@ public class RhythmGame : MonoBehaviour
         var gi = new Gradient();
         gi.SetKeys(paperKeys, alphaKeys);
         n.inner.colorGradient = gi;
+        if (n.flower != null) n.flower.color = WithAlpha(inkColor, InkAlpha(n.hitTime - t));
+        if (n.capEnd != null) n.capEnd.color = WithAlpha(inkColor, InkAlpha(n.endTime - t));
     }
 
     readonly List<float> fadeBeats = new List<float>();
@@ -1383,27 +1643,64 @@ public class RhythmGame : MonoBehaviour
         if (k >= n.sampleBeats.Length) { DrawFull(n); return; }
 
         n.go.SetActive(true);
+        if (n.capEnd != null) n.capEnd.enabled = false;
         buffer.Clear();
         for (int i = 0; i < k; i++) buffer.Add(n.samplePts[i]);
         buffer.Add(new Vector3(BeatToX(penBeat), H(n.data.HeightAt(penBeat)), 0f));
-        SetLongPoints(n, buffer.ToArray());
+        SetLongPoints(n, buffer.ToArray(), false);
         n.drawnBeat = penBeat;
     }
 
     void DrawFull(NoteView n)
     {
         n.go.SetActive(true);
-        if (n.data.type == NoteType.Long) SetLongPoints(n, n.samplePts);
+        if (n.data.type == NoteType.Long) SetLongPoints(n, n.samplePts, true);
+        if (n.capEnd != null) n.capEnd.enabled = true;
         n.drawnBeat = n.data.EndBeat;
         n.fullyDrawn = true;
     }
 
-    void SetLongPoints(NoteView n, Vector3[] pts)
+    void SetLongPoints(NoteView n, Vector3[] pts, bool full)
     {
+        // 始点・終点の花の中には帯を通さない（花の線が帯で隠れないように）
+        if (n.flower != null && pts.Length >= 2)
+        {
+            float r = tapRadius * 2f * flowerNoteScale * longCapTrim;
+            pts = ClipStart(pts, n.samplePts[0], r);
+            if (full && n.capEnd != null && pts.Length >= 2)
+            {
+                System.Array.Reverse(pts);
+                pts = ClipStart(pts, n.samplePts[n.samplePts.Length - 1], r);
+                System.Array.Reverse(pts);
+            }
+        }
         n.outer.positionCount = pts.Length;
         n.outer.SetPositions(pts);
         n.inner.positionCount = pts.Length;
         n.inner.SetPositions(pts);
+    }
+
+    /// <summary>線の頭から、center を中心とする半径 r の円の中にある部分を切り落とす</summary>
+    static Vector3[] ClipStart(Vector3[] pts, Vector3 center, float r)
+    {
+        for (int i = 0; i < pts.Length; i++)
+        {
+            if (Vector3.Distance(pts[i], center) <= r) continue;
+            if (i == 0) return pts;
+            // pts[i-1]（円の中）と pts[i]（円の外）の間で、円との交点を探す
+            Vector3 a = pts[i - 1], b = pts[i];
+            float lo = 0f, hi = 1f;
+            for (int k = 0; k < 12; k++)
+            {
+                float m = (lo + hi) * 0.5f;
+                if (Vector3.Distance(Vector3.Lerp(a, b, m), center) <= r) lo = m; else hi = m;
+            }
+            var res = new Vector3[pts.Length - i + 1];
+            res[0] = Vector3.Lerp(a, b, hi);
+            System.Array.Copy(pts, i, res, 1, pts.Length - i);
+            return res;
+        }
+        return new Vector3[0];   // 全部が円の中
     }
 
     // ------------------------------------------------------------------ pens
@@ -1617,6 +1914,25 @@ public class RhythmGame : MonoBehaviour
                 double a = Math.Abs(t - n.hitTime);
                 if (a <= goodTime && a < bestAbs) { best = n; bestAbs = a; }
             }
+        // ロングの始点も、押したタイミングで判定する（音・キラキラ）。最終の判定は終点で
+        NoteView bestLong = null;
+        double bestLongAbs = double.MaxValue;
+        foreach (var g in groups)
+            foreach (var n in g.notes)
+            {
+                if (n.judged || n.headDone || n.data.type != NoteType.Long) continue;
+                double a = Math.Abs(t - n.hitTime);
+                if (a <= goodTime && a < bestLongAbs) { bestLong = n; bestLongAbs = a; }
+            }
+        if (bestLong != null && bestLongAbs < bestAbs)
+        {
+            float dtL = (float)(t - bestLong.hitTime);
+            float dhL = playerH - bestLong.data.points[0].y;
+            Judge jl = Mathf.Abs(dtL) <= perfectTime && Mathf.Abs(dhL) <= perfectHeight ? Judge.Perfect
+                     : Mathf.Abs(dhL) <= goodHeight ? Judge.Good : Judge.Miss;
+            HeadJudge(bestLong, jl);
+            return;
+        }
         if (best == null) return;
 
         float dtSigned = (float)(t - best.hitTime);
@@ -1647,6 +1963,19 @@ public class RhythmGame : MonoBehaviour
                     continue;
                 }
 
+                // 押さないまま始点を過ぎたら、始点は Miss（音なし）
+                if (!n.headDone && t > n.hitTime + goodTime) { n.headDone = true; n.headJudge = 2; }
+
+                // 終点の近くで離したら、そこで終点のタイミング判定
+                if (lastHeld && !held && t >= n.endTime - goodTime && t <= n.endTime && n.releaseTime < 0)
+                {
+                    n.releaseTime = t;
+                    FinishLong(n);
+                    continue;
+                }
+                if (lastHeld && !held && t >= n.hitTime && t < n.endTime - goodTime && n.releaseTime < 0)
+                    n.releaseTime = t;   // 早く離しすぎた（終点は Good まで）
+
                 if (t >= n.hitTime && t <= n.endTime)
                 {
                     float beat = (float)((t - n.measureStart) / BeatSec);
@@ -1658,12 +1987,62 @@ public class RhythmGame : MonoBehaviour
                     holdOnTrack |= ok;
                 }
                 else if (t > n.endTime)
-                {
-                    float ratio = n.holdTotal > 0f ? n.holdOk / n.holdTotal : 0f;
-                    Judge j = ratio >= holdPerfectRatio ? Judge.Perfect : ratio >= holdGoodRatio ? Judge.Good : Judge.Miss;
-                    Apply(n, j, $"なぞれた割合 {ratio * 100f:0}%");
-                }
+                    FinishLong(n);
             }
+        lastHeld = held;
+    }
+
+    bool lastHeld;
+
+    /// <summary>ロングの終点：なぞれた割合と、離したタイミングの悪いほうで判定</summary>
+    void FinishLong(NoteView n)
+    {
+        float ratio = n.holdTotal > 0f ? n.holdOk / n.holdTotal : 0f;
+        Judge byRatio = ratio >= holdPerfectRatio ? Judge.Perfect : ratio >= holdGoodRatio ? Judge.Good : Judge.Miss;
+        Judge byTiming;
+        string timing;
+        if (n.releaseTime < 0) { byTiming = Judge.Perfect; timing = "最後まで"; }   // 終点まで押し続けた
+        else
+        {
+            double early = n.endTime - n.releaseTime;
+            byTiming = early <= perfectTime ? Judge.Perfect : Judge.Good;   // 早く離しすぎても Good まで
+            timing = $"{early * 1000:0}ms 早く離した";
+        }
+        Judge j = (Judge)Mathf.Max((int)byRatio, (int)byTiming);
+        Apply(n, j, $"なぞれた割合 {ratio * 100f:0}%／{timing}");
+    }
+
+    /// <summary>ロングの始点のタイミング判定：音とキラキラ、始点の花を消す（点数は終点でまとめて）</summary>
+    void HeadJudge(NoteView n, Judge j)
+    {
+        n.headDone = true;
+        n.headJudge = (int)j;
+        if (j == Judge.Miss) return;
+        PlayHitSfx(j);
+        if (n.flower != null)
+        {
+            var p = n.flower.transform.position;
+            SpawnHit(j, new Vector3(blackLineX, p.y, p.z), transform);
+            headVanish.Add(n);
+            n.headVanishAt = Time.time;
+            n.headScale = n.flower.transform.localScale;
+        }
+    }
+
+    readonly List<NoteView> headVanish = new List<NoteView>();
+
+    void UpdateHeadVanish()
+    {
+        for (int i = headVanish.Count - 1; i >= 0; i--)
+        {
+            var n = headVanish[i];
+            if (n.flower == null || n.vanishAt >= 0f) { headVanish.RemoveAt(i); continue; }
+            float u = Mathf.Clamp01((Time.time - n.headVanishAt) / Mathf.Max(0.01f, flowerVanishTime));
+            float e = 1f - (1f - u) * (1f - u);
+            n.flower.transform.localScale = n.headScale * Mathf.Lerp(1f, flowerVanishScale, e);
+            var c = n.flower.color; c.a = Mathf.Min(c.a, 1f - e); n.flower.color = c;
+            if (u >= 1f) { n.flower.enabled = false; headVanish.RemoveAt(i); }
+        }
     }
 
     void Apply(NoteView n, Judge j, string detail)
@@ -1678,7 +2057,10 @@ public class RhythmGame : MonoBehaviour
         }
         maxCombo = Mathf.Max(maxCombo, combo);
         if (j == Judge.Miss) c.a = 0.6f;
-        Shapes.SetColor(n.outer, c);   // 思い出せたノートは色づいて戻ってくる
+        n.judgeColor = c;
+        SetNoteColor(n, c);   // 思い出せたノートは色づいて戻ってくる（ロングの帯）
+        StartVanish(n, j);    // 花は消える（成功ならキラキラ）
+        PlayHitSfx(j);
         if (n.inner != null) Shapes.SetColor(n.inner, paperColor);
 
         lastJudgeText = j.ToString();
@@ -1713,11 +2095,11 @@ public class RhythmGame : MonoBehaviour
             ? $"譜面 {hudMeasureIndex % measures.Count + 1}/{measures.Count} 小節目"
             : "";
         if (this.phase == Phase.Intro) phase = "";
-        if (!demoMode)   // デモ中は、上の表示は出さない（ポップアップだけ）
+        if (!demoMode && showDebugHud)   // 上の確認用の文字（お手本のターン・小節・判定数）。展示ではオフ
             GUI.Label(new Rect(40 * s, 30 * s, 1400 * s, 50 * s), $"{stageTitle}　　{phase}   {measureInfo}   {(finished || this.phase == Phase.Intro ? "" : dots)}", st);
 
         var right = new GUIStyle(st) { alignment = TextAnchor.UpperRight, fontSize = Mathf.RoundToInt(26 * s) };
-        if (!demoMode)
+        if (!demoMode && showDebugHud)
             GUI.Label(new Rect(Screen.width - 640 * s, 30 * s, 600 * s, 160 * s),
                 $"Perfect {perfect}   Good {good}   Miss {miss}", right);
         DrawCombo(s);
